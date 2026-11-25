@@ -3,7 +3,7 @@
 use crate::{
     collection::{
         Authentication, Collection, Folder, Profile, Recipe, RecipeBody,
-        RecipeTree,
+        RecipeHooks, RecipeTree,
     },
     http::HttpMethod,
     test_util::by_id,
@@ -105,6 +105,7 @@ impl Recipe {
             headers: indexmap! {
                 "Accept".into() => "application/json".into(),
             },
+            hooks: RecipeHooks::default(),
         }
     }
 }

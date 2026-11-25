@@ -247,6 +247,15 @@ impl Generate for &RequestStateSummary {
             RequestStateSummary::BuildError { .. } => {
                 Span::styled("Build error", styles.text.error)
             }
+            RequestStateSummary::HookRunning { .. } => {
+                "Running hooks...".into()
+            }
+            RequestStateSummary::HookCancelled { .. } => {
+                "Hook cancelled".into()
+            }
+            RequestStateSummary::HookFailed { .. } => {
+                Span::styled("Hook failed", styles.text.error)
+            }
             RequestStateSummary::Loading { .. } => "Loading...".into(),
             RequestStateSummary::Response(exchange) => {
                 exchange.status.generate()

@@ -12,9 +12,9 @@ use slumber_core::{
     collection::{ProfileId, RecipeId},
     database::{CollectionDatabase, DatabaseError, ProfileFilter},
     http::{
-        BuildOptions, Exchange, ExchangeSummary, HttpEngine, RequestBuildError,
-        RequestError, RequestId, RequestRecord, RequestSeed,
-        StoredRequestError, TriggeredRequestError,
+        BuildOptions, Exchange, ExchangeSummary, HookExecution, HookRuns,
+        HttpEngine, RequestBuildError, RequestError, RequestId, RequestRecord,
+        RequestSeed, StoredRequestError, TriggeredRequestError,
     },
     render::{HttpProvider, TemplateContext},
 };
@@ -148,21 +148,125 @@ impl RequestStore {
 
     /// Mark a request as loading. Return the updated state.
     pub fn loading(&mut self, request: Arc<RequestRecord>) -> &RequestState {
-        self.replace(request.id, |state| {
-            // Requests should go building->loading, but it's possible it got
-            // cancelled right before this was called
-            if let RequestState::Building { cancel_token, .. } = state {
+        self.replace(request.id, |state| match state {
+            RequestState::Building { cancel_token, .. } => {
                 RequestState::Loading {
                     request,
-                    // Reset timer
                     start_time: Utc::now(),
+                    hooks: HookRuns::default(),
                     cancel_token,
                 }
-            } else {
-                // Can't create loading state since we don't have a join handle
+            }
+            RequestState::HookRunning {
+                cancel_token, hooks, ..
+            } => RequestState::Loading {
+                request,
+                start_time: Utc::now(),
+                hooks,
+                cancel_token,
+            },
+            state => {
                 warn!(
                     request = ?state,
-                    "Cannot mark request as loading: not in building state",
+                    "Cannot mark request as loading: not in building/hook-running state",
+                );
+                state
+            }
+        })
+    }
+
+    /// Mark a request as running before-send hooks.
+    pub fn hook_running(
+        &mut self,
+        request: Arc<RequestRecord>,
+    ) -> &RequestState {
+        self.replace(request.id, |state| match state {
+            RequestState::Building { cancel_token, .. } => {
+                RequestState::HookRunning {
+                    request,
+                    start_time: Utc::now(),
+                    hooks: HookRuns::default(),
+                    cancel_token,
+                }
+            }
+            state => {
+                warn!(
+                    request = ?state,
+                    "Cannot mark request as hook-running: not in building state",
+                );
+                state
+            }
+        })
+    }
+
+    /// Update the latest hook execution for a hook-running request.
+    pub fn update_hook(
+        &mut self,
+        id: RequestId,
+        execution: HookExecution,
+    ) -> &RequestState {
+        self.replace(id, |state| match state {
+            RequestState::HookRunning {
+                request,
+                start_time,
+                mut hooks,
+                cancel_token,
+            } => {
+                // Replace last execution if same phase+command+start? Or just
+                // match by start time. Simpler: if last is running with same
+                // command, replace it; else push.
+                if let Some(last) = hooks.executions.last_mut() {
+                    if last.start_time == execution.start_time
+                        && last.command == execution.command
+                    {
+                        *last = execution;
+                    } else {
+                        hooks.executions.push(execution);
+                    }
+                } else {
+                    hooks.executions.push(execution);
+                }
+                RequestState::HookRunning {
+                    request,
+                    start_time,
+                    hooks,
+                    cancel_token,
+                }
+            }
+            state => {
+                warn!(
+                    request = ?state,
+                    "Cannot update hook: not in hook-running state",
+                );
+                state
+            }
+        })
+    }
+
+    /// Mark hook execution as failed/aborted before send.
+    pub fn hook_failed(
+        &mut self,
+        id: RequestId,
+        hooks: HookRuns,
+        error: String,
+    ) -> &RequestState {
+        let end_time = Utc::now();
+        self.replace(id, |state| match state {
+            RequestState::HookRunning {
+                request,
+                start_time,
+                ..
+            } => RequestState::HookFailed {
+                request,
+                start_time,
+                end_time,
+                hooks,
+                error,
+            },
+            state => {
+                warn!(
+                    request = ?state,
+                    "Cannot mark hook failed: not in hook-running state",
                 );
                 state
             }
@@ -194,42 +298,36 @@ impl RequestStore {
     /// updated state. Caller is responsible for persisting the exchange in the
     /// DB.
     pub fn response(&mut self, exchange: Exchange) -> &RequestState {
-        let response_state = RequestState::new_response(exchange);
-        // Use replace just to help catch bugs
-        self.replace(response_state.id(), |state| {
-            // This indicates a bug or race condition (e.g. request cancelled as
-            // it finished). Success should always take precedence
+        let id = exchange.id;
+        self.replace(id, |state| {
             if !matches!(state, RequestState::Loading { .. }) {
                 warn!(
                     request = ?state,
                     "Unexpected prior state for request response",
                 );
             }
-
-            response_state
+            let hooks = state.hooks().cloned().unwrap_or_default();
+            RequestState::Response { exchange, hooks }
         })
     }
 
     /// Mark a request as failed because of an HTTP error. Return the updated
     /// state.
     pub fn request_error(&mut self, error: Arc<RequestError>) -> &RequestState {
-        // Use replace just to help catch bugs
         self.replace(error.request.id, |state| {
-            // This indicates a bug or race condition (e.g. request cancelled as
-            // it failed). Error should always take precedence
             if !matches!(state, RequestState::Loading { .. }) {
                 warn!(
                     request = ?state,
                     "Unexpected prior state for request error",
                 );
             }
-
-            RequestState::RequestError { error }
+            let hooks = state.hooks().cloned().unwrap_or_default();
+            RequestState::RequestError { error, hooks }
         })
     }
 
-    /// Cancel a request that is either building or loading. If it's in any
-    /// other state, it will be left alone. Return the updated state.
+    /// Cancel a request that is building, running hooks, or loading. If it's
+    /// in any other state, it will be left alone. Return the updated state.
     pub fn cancel(&mut self, id: RequestId) -> &RequestState {
         let end_time = Utc::now();
         self.replace(id, |state| match state {
@@ -249,9 +347,24 @@ impl RequestStore {
                     end_time,
                 }
             }
+            RequestState::HookRunning {
+                request,
+                start_time,
+                hooks,
+                cancel_token: Some(cancel_token),
+            } => {
+                cancel_token.cancel();
+                RequestState::HookCancelled {
+                    request,
+                    start_time,
+                    end_time,
+                    hooks,
+                }
+            }
             RequestState::Loading {
                 request,
                 start_time,
+                hooks,
                 cancel_token: Some(cancel_token),
             } => {
                 cancel_token.cancel();
@@ -259,11 +372,10 @@ impl RequestStore {
                     request,
                     start_time,
                     end_time,
+                    hooks,
                 }
             }
             state => {
-                // If the request failed/finished while the cancel event was
-                // queued, don't do anything
                 warn!(request = ?state, "Cannot cancel request");
                 state
             }
@@ -306,7 +418,7 @@ impl RequestStore {
             .requests
             .values()
             .filter_map(|state| match state {
-                RequestState::Response { exchange }
+                RequestState::Response { exchange, .. }
                     if profile_id == state.profile_id()
                         && state.recipe_id() == recipe_id =>
                 {
@@ -370,14 +482,17 @@ impl RequestStore {
         Ok(iter)
     }
 
-    /// Is the given request either building or loading, and does it have an
-    /// abort handle? Triggered requests (nested within another request's
-    /// render) cannot be cancelled independently.
+    /// Is the given request building, running hooks, or loading, and does it
+    /// have an abort handle? Triggered requests (nested within another
+    /// request's render) cannot be cancelled independently.
     pub fn can_cancel(&self, id: RequestId) -> bool {
         matches!(
             self.get(id),
             Some(
                 RequestState::Building {
+                    cancel_token: Some(_),
+                    ..
+                } | RequestState::HookRunning {
                     cancel_token: Some(_),
                     ..
                 } | RequestState::Loading {
@@ -577,14 +692,39 @@ pub enum RequestState {
     /// Something went wrong during the build :(
     BuildError { error: Arc<RequestBuildError> },
 
-    /// Request is in flight, or is *about* to be sent. There's no way to
-    /// initiate a request that doesn't immediately launch it, so Loading is
-    /// the initial state.
+    /// Built request is executing before-send hooks
+    HookRunning {
+        request: Arc<RequestRecord>,
+        start_time: DateTime<Utc>,
+        hooks: HookRuns,
+        #[cfg_attr(test, partial_eq(skip))]
+        cancel_token: Option<CancellationToken>,
+    },
+
+    /// User cancelled the request while hooks were running
+    HookCancelled {
+        request: Arc<RequestRecord>,
+        start_time: DateTime<Utc>,
+        end_time: DateTime<Utc>,
+        hooks: HookRuns,
+    },
+
+    /// A before-send hook failed and aborted the request
+    HookFailed {
+        request: Arc<RequestRecord>,
+        start_time: DateTime<Utc>,
+        end_time: DateTime<Utc>,
+        hooks: HookRuns,
+        error: String,
+    },
+
+    /// Request is in flight, or is *about* to be sent.
     Loading {
         /// This needs an Arc so the success/failure state can maintain a
         /// pointer to the request as well
         request: Arc<RequestRecord>,
         start_time: DateTime<Utc>,
+        hooks: HookRuns,
         /// A handle to abort the task running the request. Used to cancel the
         /// request. `None` for triggered requests, because they don't run at
         /// the root of a task and therefore can't be aborted independently.
@@ -598,18 +738,20 @@ pub enum RequestState {
         request: Arc<RequestRecord>,
         start_time: DateTime<Utc>,
         end_time: DateTime<Utc>,
+        hooks: HookRuns,
     },
 
     /// A resolved HTTP response, with all content loaded and ready to be
     /// displayed. This does *not necessarily* have a 2xx/3xx status code, any
     /// received response is considered a "success".
-    Response { exchange: Exchange },
+    Response { exchange: Exchange, hooks: HookRuns },
 
     /// Error occurred sending the request or receiving the response.
     RequestError {
         /// This needs an `Arc` so it can be shared with the template engine in
         /// the case of triggered chained requests
         error: Arc<RequestError>,
+        hooks: HookRuns,
     },
 }
 
@@ -620,9 +762,12 @@ impl RequestState {
         match self {
             Self::Building { id, .. } | Self::BuildCancelled { id, .. } => *id,
             Self::BuildError { error, .. } => error.id,
-            Self::Loading { request, .. }
+            Self::HookRunning { request, .. }
+            | Self::HookCancelled { request, .. }
+            | Self::HookFailed { request, .. }
+            | Self::Loading { request, .. }
             | Self::LoadingCancelled { request, .. } => request.id,
-            Self::RequestError { error } => error.request.id,
+            Self::RequestError { error, .. } => error.request.id,
             Self::Response { exchange, .. } => exchange.id,
         }
     }
@@ -633,11 +778,16 @@ impl RequestState {
             Self::Building { profile_id, .. }
             | Self::BuildCancelled { profile_id, .. } => profile_id.as_ref(),
             Self::BuildError { error } => error.profile_id.as_ref(),
-            Self::Loading { request, .. }
+            Self::HookRunning { request, .. }
+            | Self::HookCancelled { request, .. }
+            | Self::HookFailed { request, .. }
+            | Self::Loading { request, .. }
             | Self::LoadingCancelled { request, .. } => {
                 request.profile_id.as_ref()
             }
-            Self::RequestError { error } => error.request.profile_id.as_ref(),
+            Self::RequestError { error, .. } => {
+                error.request.profile_id.as_ref()
+            }
             Self::Response { exchange, .. } => {
                 exchange.request.profile_id.as_ref()
             }
@@ -650,9 +800,12 @@ impl RequestState {
             Self::Building { recipe_id, .. }
             | Self::BuildCancelled { recipe_id, .. } => recipe_id,
             Self::BuildError { error } => &error.recipe_id,
-            Self::Loading { request, .. }
+            Self::HookRunning { request, .. }
+            | Self::HookCancelled { request, .. }
+            | Self::HookFailed { request, .. }
+            | Self::Loading { request, .. }
             | Self::LoadingCancelled { request, .. } => &request.recipe_id,
-            Self::RequestError { error } => &error.request.recipe_id,
+            Self::RequestError { error, .. } => &error.request.recipe_id,
             Self::Response { exchange, .. } => &exchange.request.recipe_id,
         }
     }
@@ -664,19 +817,39 @@ impl RequestState {
             RequestState::Building { .. }
             | RequestState::BuildCancelled { .. }
             | RequestState::BuildError { .. } => None,
-            RequestState::Loading { request, .. }
+            RequestState::HookRunning { request, .. }
+            | RequestState::HookCancelled { request, .. }
+            | RequestState::HookFailed { request, .. }
+            | RequestState::Loading { request, .. }
             | RequestState::LoadingCancelled { request, .. } => Some(request),
-            RequestState::Response { exchange } => Some(&exchange.request),
-            RequestState::RequestError { error } => Some(&error.request),
+            RequestState::Response { exchange, .. } => Some(&exchange.request),
+            RequestState::RequestError { error, .. } => Some(&error.request),
         }
     }
 
-    /// Get metadata about a request. Return `None` if the request hasn't been
-    /// successfully built (yet)
+    /// Get hook executions for this request, if any hooks have run or are
+    /// running.
+    pub fn hooks(&self) -> Option<&HookRuns> {
+        match self {
+            Self::HookRunning { hooks, .. }
+            | Self::HookCancelled { hooks, .. }
+            | Self::HookFailed { hooks, .. }
+            | Self::Loading { hooks, .. }
+            | Self::LoadingCancelled { hooks, .. }
+            | Self::Response { hooks, .. }
+            | Self::RequestError { hooks, .. } => Some(hooks),
+            Self::Building { .. }
+            | Self::BuildCancelled { .. }
+            | Self::BuildError { .. } => None,
+        }
+    }
+
+    /// Get metadata about a request.
     pub fn request_metadata(&self) -> RequestMetadata {
         match self {
             // In-progress states
             Self::Building { start_time, .. }
+            | Self::HookRunning { start_time, .. }
             | Self::Loading { start_time, .. } => RequestMetadata {
                 start_time: *start_time,
                 end_time: None,
@@ -684,6 +857,16 @@ impl RequestState {
 
             // Error states
             Self::BuildCancelled {
+                start_time,
+                end_time,
+                ..
+            }
+            | Self::HookCancelled {
+                start_time,
+                end_time,
+                ..
+            }
+            | Self::HookFailed {
                 start_time,
                 end_time,
                 ..
@@ -700,7 +883,7 @@ impl RequestState {
                 start_time: error.start_time,
                 end_time: Some(error.end_time),
             },
-            Self::RequestError { error } => RequestMetadata {
+            Self::RequestError { error, .. } => RequestMetadata {
                 start_time: error.start_time,
                 end_time: Some(error.end_time),
             },
@@ -713,10 +896,10 @@ impl RequestState {
         }
     }
 
-    /// Get metadata about the request. Return `None` if the response hasn't
+    /// Get metadata about the response. Return `None` if the response hasn't
     /// been received, or the request failed.
     pub fn response_metadata(&self) -> Option<ResponseMetadata> {
-        if let RequestState::Response { exchange } = self {
+        if let RequestState::Response { exchange, .. } = self {
             Some(ResponseMetadata {
                 status: exchange.response.status,
                 size: exchange.response.body.size(),
@@ -728,7 +911,10 @@ impl RequestState {
 
     /// Create a request state from a completed response
     fn new_response(exchange: Exchange) -> Self {
-        Self::Response { exchange }
+        Self::Response {
+            exchange,
+            hooks: HookRuns::default(),
+        }
     }
 }
 
@@ -780,6 +966,20 @@ pub enum RequestStateSummary {
         start_time: DateTime<Utc>,
         end_time: DateTime<Utc>,
     },
+    HookRunning {
+        id: RequestId,
+        start_time: DateTime<Utc>,
+    },
+    HookCancelled {
+        id: RequestId,
+        start_time: DateTime<Utc>,
+        end_time: DateTime<Utc>,
+    },
+    HookFailed {
+        id: RequestId,
+        start_time: DateTime<Utc>,
+        end_time: DateTime<Utc>,
+    },
     Loading {
         id: RequestId,
         start_time: DateTime<Utc>,
@@ -803,6 +1003,9 @@ impl RequestStateSummary {
             Self::Building { id, .. }
             | Self::BuildCancelled { id, .. }
             | Self::BuildError { id, .. }
+            | Self::HookRunning { id, .. }
+            | Self::HookCancelled { id, .. }
+            | Self::HookFailed { id, .. }
             | Self::Loading { id, .. }
             | Self::LoadingCancelled { id, .. }
             | Self::RequestError { id, .. } => *id,
@@ -817,6 +1020,9 @@ impl RequestStateSummary {
             Self::Building { start_time, .. }
             | Self::BuildCancelled { start_time, .. }
             | Self::BuildError { start_time, .. }
+            | Self::HookRunning { start_time, .. }
+            | Self::HookCancelled { start_time, .. }
+            | Self::HookFailed { start_time, .. }
             | Self::Loading { start_time, .. }
             | Self::LoadingCancelled { start_time, .. }
             | Self::RequestError { start_time, .. } => *start_time,
@@ -827,11 +1033,10 @@ impl RequestStateSummary {
     /// Elapsed time for the active request. If pending, this is a running
     /// total. Otherwise end time - start time.
     pub fn duration(&self) -> TimeDelta {
-        // It'd be nice to dedupe this with the calculation used for
-        // RequestMetadata, but it's not that easy
         match self {
             // In-progress states
             Self::Building { start_time, .. }
+            | Self::HookRunning { start_time, .. }
             | Self::Loading { start_time, .. } => Utc::now() - start_time,
 
             // Error states
@@ -841,6 +1046,16 @@ impl RequestStateSummary {
                 ..
             }
             | Self::BuildError {
+                start_time,
+                end_time,
+                ..
+            }
+            | Self::HookCancelled {
+                start_time,
+                end_time,
+                ..
+            }
+            | Self::HookFailed {
                 start_time,
                 end_time,
                 ..
@@ -884,6 +1099,34 @@ impl From<&RequestState> for RequestStateSummary {
                 start_time: error.start_time,
                 end_time: error.end_time,
             },
+            RequestState::HookRunning {
+                request,
+                start_time,
+                ..
+            } => Self::HookRunning {
+                id: request.id,
+                start_time: *start_time,
+            },
+            RequestState::HookCancelled {
+                request,
+                start_time,
+                end_time,
+                ..
+            } => Self::HookCancelled {
+                id: request.id,
+                start_time: *start_time,
+                end_time: *end_time,
+            },
+            RequestState::HookFailed {
+                request,
+                start_time,
+                end_time,
+                ..
+            } => Self::HookFailed {
+                id: request.id,
+                start_time: *start_time,
+                end_time: *end_time,
+            },
             RequestState::Loading {
                 request,
                 start_time,
@@ -902,10 +1145,10 @@ impl From<&RequestState> for RequestStateSummary {
                 start_time: *start_time,
                 end_time: *end_time,
             },
-            RequestState::Response { exchange } => {
+            RequestState::Response { exchange, .. } => {
                 Self::Response(exchange.summary())
             }
-            RequestState::RequestError { error } => Self::RequestError {
+            RequestState::RequestError { error, .. } => Self::RequestError {
                 id: error.request.id,
                 start_time: error.start_time,
                 end_time: error.end_time,

@@ -185,6 +185,7 @@ impl IntoV4 for v3::Recipe {
             authentication: self.authentication.into_v4(chains)?,
             query: self.query.into_v4(chains)?,
             headers: self.headers.into_v4(chains)?,
+            hooks: Default::default(),
         })
     }
 }

@@ -356,6 +356,7 @@ impl From<Request> for RecipeNode {
             ),
             headers,
             authentication,
+            hooks: Default::default(),
         })
     }
 }

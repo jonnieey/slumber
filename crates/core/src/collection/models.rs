@@ -269,6 +269,46 @@ impl slumber_util::Factory for Folder {
     }
 }
 
+/// Hooks to run around request execution
+#[derive(Clone, Debug, Default, Serialize)]
+#[cfg_attr(any(test, feature = "test"), derive(PartialEq))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RecipeHooks {
+    /// Hooks that run after the request is successfully built, but before the
+    /// HTTP request is sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(default))]
+    pub before_send: Vec<Hook>,
+}
+
+impl RecipeHooks {
+    /// Are there no hooks configured?
+    pub fn is_empty(&self) -> bool {
+        self.before_send.is_empty()
+    }
+}
+
+/// A shell command to run as part of a recipe hook
+#[derive(Clone, Debug, Serialize)]
+#[cfg_attr(any(test, feature = "test"), derive(PartialEq))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Hook {
+    /// Command argv. The first element is the program; no shell is used.
+    pub command: Vec<String>,
+    /// If true, a hook failure is logged but does not abort the request.
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(default = "hook_continue_on_error_default")
+    )]
+    pub continue_on_error: bool,
+}
+
+#[cfg(feature = "schema")]
+fn hook_continue_on_error_default() -> bool {
+    false
+}
+
 /// A definition of how to build an HTTP request. This is also commonly called
 /// "request" throughout Slumber documentation because that term is more common
 /// and intuitive.
@@ -336,6 +376,10 @@ pub struct Recipe {
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     #[cfg_attr(feature = "schema", schemars(default))]
     pub headers: IndexMap<String, Template>,
+    /// Hooks to run around request execution
+    #[serde(default, skip_serializing_if = "RecipeHooks::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(default))]
+    pub hooks: RecipeHooks,
 }
 
 impl Recipe {
@@ -392,6 +436,7 @@ impl slumber_util::Factory for Recipe {
             authentication: None,
             query: IndexMap::new(),
             headers: IndexMap::new(),
+            hooks: RecipeHooks::default(),
         }
     }
 }

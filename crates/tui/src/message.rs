@@ -13,7 +13,8 @@ use slumber_core::{
     collection::{Collection, CollectionError, ProfileId, RecipeId},
     database::ProfileFilter,
     http::{
-        Exchange, RequestBuildError, RequestError, RequestId, RequestRecord,
+        Exchange, HookExecution, HookRuns, RequestBuildError, RequestError,
+        RequestId, RequestRecord,
     },
     render::TemplateContext,
 };
@@ -180,6 +181,19 @@ pub enum HttpMessage {
     ///
     /// The error is wrapped in `Arc` because it may be shared with other tasks.
     BuildError(Arc<RequestBuildError>),
+    /// Before-send hooks are running
+    HookRunning(Arc<RequestRecord>),
+    /// Progress update for a running hook
+    HookUpdate {
+        request_id: RequestId,
+        execution: HookExecution,
+    },
+    /// Before-send hooks failed and aborted the request
+    HookFailed {
+        request_id: RequestId,
+        hooks: HookRuns,
+        error: String,
+    },
     /// Request was sent and we're now waiting on a response
     Loading(Arc<RequestRecord>),
     /// The HTTP request either succeeded or failed. We don't need to store the

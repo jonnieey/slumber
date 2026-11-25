@@ -359,6 +359,7 @@ async fn test_load_summaries(mut store: RequestStore) {
         RequestState::Loading {
             request: request.into(),
             start_time: Utc::now(),
+            hooks: slumber_core::http::HookRuns::default(),
             cancel_token: None,
         },
     );
@@ -376,6 +377,7 @@ async fn test_load_summaries(mut store: RequestStore) {
                 end_time: Utc::now(),
             }
             .into(),
+            hooks: slumber_core::http::HookRuns::default(),
         },
     );
 

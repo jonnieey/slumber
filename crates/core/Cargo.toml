@@ -41,7 +41,7 @@ slumber_template = {workspace = true}
 slumber_util = {workspace = true}
 strum = {workspace = true, features = ["derive"]}
 thiserror = {workspace = true}
-tokio = {workspace = true, features = ["fs", "process"]}
+tokio = {workspace = true, features = ["fs", "macros", "process"]}
 tokio-util = {workspace = true, features = ["io"]}
 tracing = {workspace = true}
 url = {workspace = true, features = ["serde"]}

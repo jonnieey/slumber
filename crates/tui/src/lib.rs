@@ -33,7 +33,10 @@ use slumber_config::{Action, Config};
 use slumber_core::{
     collection::{Collection, CollectionFile, ProfileId, RecipeId},
     database::{CollectionDatabase, Database},
-    http::{HttpEngine, RequestId, RequestSeed, RequestTicket},
+    http::{
+        HookRunContext, HttpEngine, RequestId, RequestSeed, RequestTicket,
+        run_before_send_hooks,
+    },
     render::{Prompter, TemplateContext},
 };
 use slumber_util::yaml::SourceLocation;
@@ -424,6 +427,33 @@ where
                 let id = self.state.request_store.build_error(error).id();
                 RequestDisposition::Change(id)
             }
+            HttpMessage::HookRunning(request) => {
+                let id = self.state.request_store.hook_running(request).id();
+                RequestDisposition::Change(id)
+            }
+            HttpMessage::HookUpdate {
+                request_id,
+                execution,
+            } => {
+                let id = self
+                    .state
+                    .request_store
+                    .update_hook(request_id, execution)
+                    .id();
+                RequestDisposition::Change(id)
+            }
+            HttpMessage::HookFailed {
+                request_id,
+                hooks,
+                error,
+            } => {
+                let id = self
+                    .state
+                    .request_store
+                    .hook_failed(request_id, hooks, error)
+                    .id();
+                RequestDisposition::Change(id)
+            }
             HttpMessage::Loading(request) => {
                 let id = self.state.request_store.loading(request).id();
                 RequestDisposition::Change(id)
@@ -535,21 +565,70 @@ where
         // collections while the request is building OR loading, it will still
         // be persisted to the correct DB.
         let persist_to = self.persist_to(&recipe_id);
+        let hooks = self
+            .collection()
+            .ok_or_else(|| anyhow!("No collection loaded"))?
+            .recipes
+            .get_recipe(&recipe_id)
+            .map(|recipe| recipe.hooks.clone())
+            .unwrap_or_default();
+        let collection_root = self.state.collection_file.parent().to_path_buf();
 
         // Don't use spawn_result here, because errors are handled specially for
         // requests
         let cancel_token = CancellationToken::new();
+        let task_cancel = cancel_token.clone();
         let future = async move {
             // Build the request
             let result = http_engine.build(seed, &template_context).await;
             let ticket = match result {
                 Ok(ticket) => ticket,
                 Err(error) => {
-                    // Report the error, but don't actually return anything
                     messages_tx.send(HttpMessage::BuildError(error.into()));
                     return;
                 }
             };
+
+            if !hooks.before_send.is_empty() {
+                messages_tx.send(HttpMessage::HookRunning(Arc::clone(
+                    ticket.record(),
+                )));
+                let hook_result = run_before_send_hooks(
+                    &hooks,
+                    HookRunContext {
+                        collection_root: &collection_root,
+                        request: ticket.record(),
+                    },
+                    &task_cancel,
+                    {
+                        let messages_tx = messages_tx.clone();
+                        let request_id = ticket.record().id;
+                        move |execution| {
+                            messages_tx.send(HttpMessage::HookUpdate {
+                                request_id,
+                                execution,
+                            });
+                        }
+                    },
+                )
+                .await;
+
+                if hook_result.cancelled {
+                    // Cancellation is handled by the cancel message path;
+                    // avoid double-reporting.
+                    return;
+                }
+                if let Some(error) = hook_result.abort_error {
+                    messages_tx.send(HttpMessage::HookFailed {
+                        request_id: ticket.record().id,
+                        hooks: slumber_core::http::HookRuns {
+                            executions: hook_result.executions,
+                        },
+                        error,
+                    });
+                    return;
+                }
+            }
 
             Self::send_request_inner(ticket, persist_to, messages_tx).await;
         };
@@ -759,7 +838,7 @@ where
         else {
             bail!("Request not in store")
         };
-        let RequestState::Response { exchange } = request_state else {
+        let RequestState::Response { exchange, .. } = request_state else {
             bail!("Request is not complete")
         };
         // Get a suggested file name from the response if possible

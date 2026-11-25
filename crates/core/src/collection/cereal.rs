@@ -9,9 +9,9 @@
 
 use crate::{
     collection::{
-        Authentication, Collection, Folder, Profile, ProfileId,
-        QueryParameterValue, Recipe, RecipeBody, RecipeId, RecipeTree,
-        ValueTemplate, recipe_tree::RecipeNode,
+        Authentication, Collection, Folder, Hook, Profile, ProfileId,
+        QueryParameterValue, Recipe, RecipeBody, RecipeHooks, RecipeId,
+        RecipeTree, ValueTemplate, recipe_tree::RecipeNode,
     },
     http::HttpMethod,
 };
@@ -243,9 +243,58 @@ impl DeserializeYaml for Recipe {
                 .into_iter()
                 .map(|(k, v)| (k.to_lowercase(), v))
                 .collect(),
+            hooks: deserializer.get(Field::new("hooks").opt(), source_map)?,
         };
         deserializer.done()?;
         Ok(recipe)
+    }
+}
+
+impl DeserializeYaml for RecipeHooks {
+    fn expected() -> Expected {
+        Expected::Mapping
+    }
+
+    fn deserialize(
+        yaml: SourcedYaml,
+        source_map: &SourceMap,
+    ) -> yaml::Result<Self> {
+        let mut deserializer = StructDeserializer::new(yaml)?;
+        let hooks = Self {
+            before_send: deserializer
+                .get(Field::new("before_send").opt(), source_map)?,
+        };
+        deserializer.done()?;
+        Ok(hooks)
+    }
+}
+
+impl DeserializeYaml for Hook {
+    fn expected() -> Expected {
+        Expected::Mapping
+    }
+
+    fn deserialize(
+        yaml: SourcedYaml,
+        source_map: &SourceMap,
+    ) -> yaml::Result<Self> {
+        let location = yaml.location;
+        let mut deserializer = StructDeserializer::new(yaml)?;
+        let command: Vec<String> =
+            deserializer.get(Field::new("command"), source_map)?;
+        if command.is_empty() {
+            return Err(LocatedError::other(
+                CerealError::HookCommandEmpty,
+                location,
+            ));
+        }
+        let hook = Self {
+            command,
+            continue_on_error: deserializer
+                .get(Field::new("continue_on_error").or(false), source_map)?,
+        };
+        deserializer.done()?;
+        Ok(hook)
     }
 }
 
@@ -456,6 +505,10 @@ enum CerealError {
         folders must have a `requests` field"
     )]
     UnknownRecipeNodeVariant,
+
+    /// Hook command must have at least the program name
+    #[error("Hook `command` must be a non-empty array")]
+    HookCommandEmpty,
 }
 
 /// A type that has an `id` field. This is ripe for a derive macro, maybe a fun

@@ -480,4 +480,61 @@ requests:
             "Serialized & re-deserialization incorrect"
         );
     }
+
+    /// Recipe hooks parse and validate
+    #[rstest]
+    fn test_recipe_hooks_parse() {
+        let yaml = r#"
+requests:
+  r1:
+    method: GET
+    url: http://localhost
+    hooks:
+      before_send:
+        - command: ["echo", "hello"]
+        - command: ["sh", "-c", "exit 0"]
+          continue_on_error: true
+"#;
+        let collection = Collection::parse(yaml).unwrap();
+        let recipe = collection.recipes.try_get_recipe(&"r1".into()).unwrap();
+        assert_eq!(
+            recipe.hooks,
+            crate::collection::RecipeHooks {
+                before_send: vec![
+                    crate::collection::Hook {
+                        command: vec!["echo".into(), "hello".into()],
+                        continue_on_error: false,
+                    },
+                    crate::collection::Hook {
+                        command: vec![
+                            "sh".into(),
+                            "-c".into(),
+                            "exit 0".into()
+                        ],
+                        continue_on_error: true,
+                    },
+                ],
+            }
+        );
+    }
+
+    #[rstest]
+    #[case::empty_command(
+        r#"
+requests:
+  r1:
+    method: GET
+    url: http://localhost
+    hooks:
+      before_send:
+        - command: []
+"#,
+        "Hook `command` must be a non-empty array"
+    )]
+    fn test_recipe_hooks_parse_error(
+        #[case] yaml: &str,
+        #[case] expected_error: &str,
+    ) {
+        assert_err(Collection::parse(yaml), expected_error);
+    }
 }

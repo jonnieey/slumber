@@ -9,6 +9,7 @@ use crate::{
         },
         component::{
             Canvas, Component, ComponentId, Draw, DrawMetadata,
+            hooks_view::HooksView,
             internal::{Child, ToChild},
             request_view::RequestView,
             response_view::{ResponseBodyView, ResponseHeadersView},
@@ -241,6 +242,7 @@ enum Tab {
     #[default]
     Body,
     Headers,
+    Hooks,
 }
 
 /// Content under the tab bar. Only rendered when a request state is present
@@ -258,6 +260,26 @@ struct ExchangePaneContent {
     _tick_loop: Option<TickLoop>,
 }
 
+fn maybe_hooks_view(hooks: &slumber_core::http::HookRuns) -> Option<HooksView> {
+    if hooks.is_empty() {
+        None
+    } else {
+        Some(HooksView::new(hooks))
+    }
+}
+
+fn draw_hooks_or_message(
+    canvas: &mut Canvas,
+    hooks: Option<&HooksView>,
+    area: ratatui::layout::Rect,
+) {
+    if let Some(hooks) = hooks {
+        canvas.draw(hooks, (), area, true);
+    } else {
+        canvas.render_widget("No hooks executed", area);
+    }
+}
+
 impl ExchangePaneContent {
     fn new(request_state: &RequestState) -> Self {
         let state = match request_state {
@@ -270,17 +292,41 @@ impl ExchangePaneContent {
                     error: (error as &dyn Error).generate(),
                 }
             }
-            RequestState::Loading { request, .. } => {
+            RequestState::HookRunning { request, hooks, .. } => {
+                ExchangePaneContentState::HookRunning {
+                    request: RequestView::new(Arc::clone(request)),
+                    hooks: HooksView::new(hooks),
+                }
+            }
+            RequestState::HookCancelled { request, hooks, .. } => {
+                ExchangePaneContentState::HookCancelled {
+                    request: RequestView::new(Arc::clone(request)),
+                    hooks: HooksView::new(hooks),
+                }
+            }
+            RequestState::HookFailed {
+                request,
+                hooks,
+                error,
+                ..
+            } => ExchangePaneContentState::HookFailed {
+                request: RequestView::new(Arc::clone(request)),
+                hooks: HooksView::new(hooks),
+                error: Text::from(error.clone()),
+            },
+            RequestState::Loading { request, hooks, .. } => {
                 ExchangePaneContentState::Loading {
                     request: RequestView::new(Arc::clone(request)),
+                    hooks: maybe_hooks_view(hooks),
                 }
             }
-            RequestState::LoadingCancelled { request, .. } => {
+            RequestState::LoadingCancelled { request, hooks, .. } => {
                 ExchangePaneContentState::LoadingCancelled {
                     request: RequestView::new(Arc::clone(request)),
+                    hooks: maybe_hooks_view(hooks),
                 }
             }
-            RequestState::Response { exchange } => {
+            RequestState::Response { exchange, hooks } => {
                 ExchangePaneContentState::Response {
                     request: RequestView::new(Arc::clone(&exchange.request)),
                     response_headers: ResponseHeadersView::new(Arc::clone(
@@ -290,22 +336,22 @@ impl ExchangePaneContent {
                         exchange.request.recipe_id.clone(),
                         Arc::clone(&exchange.response),
                     ),
+                    hooks: maybe_hooks_view(hooks),
                 }
             }
-            RequestState::RequestError { error } => {
+            RequestState::RequestError { error, hooks } => {
                 ExchangePaneContentState::RequestError {
                     request: RequestView::new(Arc::clone(&error.request)),
                     error: (error as &dyn Error).generate(),
+                    hooks: maybe_hooks_view(hooks),
                 }
             }
         };
 
-        // If request is building or loading, spawn a task that will send empty
-        // messages to the main loop periodically. This ensures the loading
-        // timer will update.
         let tick_loop = if matches!(
             state,
             ExchangePaneContentState::Building
+                | ExchangePaneContentState::HookRunning { .. }
                 | ExchangePaneContentState::Loading { .. }
         ) {
             Some(TickLoop::new(&ViewContext::messages_tx()))
@@ -395,6 +441,9 @@ impl Component for ExchangePaneContent {
             ExchangePaneContentState::Building
             | ExchangePaneContentState::BuildCancelled
             | ExchangePaneContentState::BuildError { .. }
+            | ExchangePaneContentState::HookRunning { .. }
+            | ExchangePaneContentState::HookCancelled { .. }
+            | ExchangePaneContentState::HookFailed { .. }
             | ExchangePaneContentState::Loading { .. }
             | ExchangePaneContentState::LoadingCancelled { .. }
             | ExchangePaneContentState::RequestError { .. } => false,
@@ -475,31 +524,50 @@ impl Component for ExchangePaneContent {
     }
 
     fn children(&mut self) -> Vec<Child<'_>> {
-        // Add tab content
         let mut children = match &mut self.state {
             ExchangePaneContentState::Building
             | ExchangePaneContentState::BuildCancelled
             | ExchangePaneContentState::BuildError { .. } => vec![],
-            ExchangePaneContentState::Loading { request }
-            | ExchangePaneContentState::LoadingCancelled { request } => {
-                vec![request.to_child()]
+            ExchangePaneContentState::HookRunning { request, hooks }
+            | ExchangePaneContentState::HookCancelled { request, hooks }
+            | ExchangePaneContentState::HookFailed { request, hooks, .. } => {
+                vec![request.to_child(), hooks.to_child()]
+            }
+            ExchangePaneContentState::Loading { request, hooks }
+            | ExchangePaneContentState::LoadingCancelled { request, hooks } => {
+                let mut c = vec![request.to_child()];
+                if let Some(hooks) = hooks {
+                    c.push(hooks.to_child());
+                }
+                c
             }
             ExchangePaneContentState::Response {
                 request,
                 response_headers,
                 response_body,
-            } => vec![
-                request.to_child(),
-                response_headers.to_child(),
-                response_body.to_child(),
-            ],
-            ExchangePaneContentState::RequestError { request, .. } => {
-                vec![request.to_child()]
+                hooks,
+            } => {
+                let mut c = vec![
+                    request.to_child(),
+                    response_headers.to_child(),
+                    response_body.to_child(),
+                ];
+                if let Some(hooks) = hooks {
+                    c.push(hooks.to_child());
+                }
+                c
+            }
+            ExchangePaneContentState::RequestError {
+                request, hooks, ..
+            } => {
+                let mut c = vec![request.to_child()];
+                if let Some(hooks) = hooks {
+                    c.push(hooks.to_child());
+                }
+                c
             }
         };
 
-        // Content before tabs so the query text box gets priority on left/right
-        // arrow keys
         children.push(self.tabs.to_child());
         children
     }
@@ -511,6 +579,8 @@ impl Draw for ExchangePaneContent {
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)])
                 .areas(metadata.area());
         canvas.draw(&self.tabs, (), tabs_area, true);
+
+        let selected = self.tabs.selected();
         match &self.state {
             ExchangePaneContentState::Building => {
                 canvas.render_widget("Initializing request...", content_area);
@@ -521,21 +591,68 @@ impl Draw for ExchangePaneContent {
             ExchangePaneContentState::BuildError { error } => {
                 canvas.render_widget(error, content_area);
             }
-            ExchangePaneContentState::Loading { request } => {
-                match self.tabs.selected() {
+            ExchangePaneContentState::HookRunning { request, hooks } => {
+                match selected {
                     Tab::Request => {
                         canvas.draw(request, (), content_area, true);
                     }
+                    Tab::Hooks => {
+                        canvas.draw(hooks, (), content_area, true);
+                    }
+                    Tab::Body | Tab::Headers => {
+                        canvas.render_widget("Running hooks...", content_area);
+                    }
+                }
+            }
+            ExchangePaneContentState::HookCancelled { request, hooks } => {
+                match selected {
+                    Tab::Request => {
+                        canvas.draw(request, (), content_area, true);
+                    }
+                    Tab::Hooks => {
+                        canvas.draw(hooks, (), content_area, true);
+                    }
+                    Tab::Body | Tab::Headers => {
+                        canvas.render_widget("Request cancelled", content_area);
+                    }
+                }
+            }
+            ExchangePaneContentState::HookFailed {
+                request,
+                hooks,
+                error,
+            } => match selected {
+                Tab::Request => canvas.draw(request, (), content_area, true),
+                Tab::Hooks => canvas.draw(hooks, (), content_area, true),
+                Tab::Body | Tab::Headers => {
+                    canvas.render_widget(error, content_area);
+                }
+            },
+            ExchangePaneContentState::Loading { request, hooks } => {
+                match selected {
+                    Tab::Request => {
+                        canvas.draw(request, (), content_area, true);
+                    }
+                    Tab::Hooks => draw_hooks_or_message(
+                        canvas,
+                        hooks.as_ref(),
+                        content_area,
+                    ),
                     Tab::Body | Tab::Headers => {
                         canvas.render_widget("Loading...", content_area);
                     }
                 }
             }
-            ExchangePaneContentState::LoadingCancelled { request } => {
-                match self.tabs.selected() {
+            ExchangePaneContentState::LoadingCancelled { request, hooks } => {
+                match selected {
                     Tab::Request => {
                         canvas.draw(request, (), content_area, true);
                     }
+                    Tab::Hooks => draw_hooks_or_message(
+                        canvas,
+                        hooks.as_ref(),
+                        content_area,
+                    ),
                     Tab::Body | Tab::Headers => {
                         canvas.render_widget("Request cancelled", content_area);
                     }
@@ -545,23 +662,30 @@ impl Draw for ExchangePaneContent {
                 request,
                 response_body,
                 response_headers,
-            } => match self.tabs.selected() {
+                hooks,
+            } => match selected {
                 Tab::Request => canvas.draw(request, (), content_area, true),
                 Tab::Body => canvas.draw(response_body, (), content_area, true),
                 Tab::Headers => {
                     canvas.draw(response_headers, (), content_area, true);
                 }
-            },
-            ExchangePaneContentState::RequestError { request, error } => {
-                match self.tabs.selected() {
-                    Tab::Request => {
-                        canvas.draw(request, (), content_area, true);
-                    }
-                    Tab::Body | Tab::Headers => {
-                        canvas.render_widget(error, content_area);
-                    }
+                Tab::Hooks => {
+                    draw_hooks_or_message(canvas, hooks.as_ref(), content_area)
                 }
-            }
+            },
+            ExchangePaneContentState::RequestError {
+                request,
+                error,
+                hooks,
+            } => match selected {
+                Tab::Request => canvas.draw(request, (), content_area, true),
+                Tab::Hooks => {
+                    draw_hooks_or_message(canvas, hooks.as_ref(), content_area)
+                }
+                Tab::Body | Tab::Headers => {
+                    canvas.render_widget(error, content_area);
+                }
+            },
         }
     }
 }
@@ -574,20 +698,37 @@ enum ExchangePaneContentState {
     BuildError {
         error: Text<'static>,
     },
+    HookRunning {
+        request: RequestView,
+        hooks: HooksView,
+    },
+    HookCancelled {
+        request: RequestView,
+        hooks: HooksView,
+    },
+    HookFailed {
+        request: RequestView,
+        hooks: HooksView,
+        error: Text<'static>,
+    },
     Loading {
         request: RequestView,
+        hooks: Option<HooksView>,
     },
     LoadingCancelled {
         request: RequestView,
+        hooks: Option<HooksView>,
     },
     Response {
         request: RequestView,
         response_headers: ResponseHeadersView,
         response_body: ResponseBodyView,
+        hooks: Option<HooksView>,
     },
     RequestError {
         request: RequestView,
         error: Text<'static>,
+        hooks: Option<HooksView>,
     },
 }
 
@@ -597,8 +738,11 @@ impl ExchangePaneContentState {
             Self::Building | Self::BuildCancelled | Self::BuildError { .. } => {
                 None
             }
-            Self::Loading { request }
-            | Self::LoadingCancelled { request }
+            Self::HookRunning { request, .. }
+            | Self::HookCancelled { request, .. }
+            | Self::HookFailed { request, .. }
+            | Self::Loading { request, .. }
+            | Self::LoadingCancelled { request, .. }
             | Self::Response { request, .. }
             | Self::RequestError { request, .. } => Some(request),
         }
@@ -606,13 +750,23 @@ impl ExchangePaneContentState {
 
     fn response(&self) -> Option<&ResponseBodyView> {
         match self {
-            Self::Building
-            | Self::BuildCancelled
-            | Self::BuildError { .. }
-            | Self::Loading { .. }
-            | Self::LoadingCancelled { .. }
-            | Self::RequestError { .. } => None,
             Self::Response { response_body, .. } => Some(response_body),
+            _ => None,
+        }
+    }
+
+    fn hooks(&self) -> Option<&HooksView> {
+        match self {
+            Self::HookRunning { hooks, .. }
+            | Self::HookCancelled { hooks, .. }
+            | Self::HookFailed { hooks, .. } => Some(hooks),
+            Self::Loading { hooks, .. }
+            | Self::LoadingCancelled { hooks, .. }
+            | Self::Response { hooks, .. }
+            | Self::RequestError { hooks, .. } => hooks.as_ref(),
+            Self::Building | Self::BuildCancelled | Self::BuildError { .. } => {
+                None
+            }
         }
     }
 }
@@ -628,4 +782,57 @@ enum ExchangePaneMenuAction {
     SaveResponseBody,
     ResendRequest,
     DeleteRequest,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::test_util::{TestComponent, TestHarness, harness};
+    use rstest::rstest;
+    use slumber_core::{
+        collection::RecipeNodeType,
+        http::{HookExecution, HookPhase, HookRuns, HookStatus, RequestRecord},
+    };
+    use slumber_util::Factory;
+    use std::sync::Arc;
+    use terminput::KeyCode;
+
+    /// Hook-running state should render a Hooks tab with hook output
+    #[rstest]
+    #[tokio::test]
+    async fn test_hook_running_tab_renders(mut harness: TestHarness) {
+        let request = Arc::new(RequestRecord::factory((
+            Some("profile1".into()),
+            "recipe1".into(),
+        )));
+        let hook = slumber_core::collection::Hook {
+            command: vec!["echo".into(), "hello".into()],
+            continue_on_error: false,
+        };
+        let mut exec = HookExecution::running(HookPhase::BeforeSend, &hook);
+        exec.stdout = "hello\n".into();
+        exec.status = HookStatus::Success;
+        exec.end_time = Some(exec.start_time);
+
+        let state = RequestState::HookRunning {
+            request,
+            start_time: chrono::Utc::now(),
+            hooks: HookRuns {
+                executions: vec![exec],
+            },
+            cancel_token: None,
+        };
+
+        let mut component = TestComponent::new(
+            &mut harness,
+            ExchangePane::new(Some(&state), Some(RecipeNodeType::Recipe)),
+        );
+
+        // Navigate to Hooks tab (Request, Body, Headers, Hooks)
+        component.int(&mut harness).send_keys([
+            KeyCode::Right,
+            KeyCode::Right,
+            KeyCode::Right,
+        ]);
+    }
 }

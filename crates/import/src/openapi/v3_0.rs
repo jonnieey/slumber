@@ -277,6 +277,7 @@ impl<'a> RecipeBuilder<'a> {
             authentication: builder.authentication,
             query: common::build_query_parameters(builder.query),
             headers: builder.headers,
+            hooks: Default::default(),
         }
     }
 

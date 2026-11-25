@@ -5,6 +5,7 @@ mod exchange_pane;
 mod footer;
 mod help;
 mod history;
+mod hooks_view;
 mod internal;
 mod misc;
 mod primary;

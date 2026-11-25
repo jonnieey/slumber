@@ -183,6 +183,7 @@ fn try_build_recipe(
         body,
         headers,
         query,
+        hooks: Default::default(),
     })
 }
 

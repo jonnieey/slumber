@@ -36,10 +36,12 @@
 //! ```
 
 mod curl;
+mod hooks;
 mod models;
 #[cfg(test)]
 mod tests;
 
+pub use hooks::*;
 pub use models::*;
 
 use crate::{
