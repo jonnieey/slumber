@@ -494,6 +494,8 @@ requests:
         - command: ["echo", "hello"]
         - command: ["sh", "-c", "exit 0"]
           continue_on_error: true
+      after_response:
+        - command: ["echo", "response"]
       after_complete:
         - command: ["echo", "cleanup"]
           continue_on_error: true
@@ -517,6 +519,10 @@ requests:
                         continue_on_error: true,
                     },
                 ],
+                after_response: vec![crate::collection::Hook {
+                    command: vec!["echo".into(), "response".into()],
+                    continue_on_error: false,
+                }],
                 after_complete: vec![crate::collection::Hook {
                     command: vec!["echo".into(), "cleanup".into()],
                     continue_on_error: true,

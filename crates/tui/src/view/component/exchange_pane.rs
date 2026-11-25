@@ -299,6 +299,36 @@ impl ExchangePaneContent {
                 content.set_hooks(maybe_hooks_view(hooks));
                 content
             }
+            RequestState::AfterResponseRunning {
+                exchange, hooks, ..
+            } => ExchangePaneContentState::AfterResponseRunning {
+                request: RequestView::new(Arc::clone(&exchange.request)),
+                response_headers: ResponseHeadersView::new(Arc::clone(
+                    &exchange.response,
+                )),
+                response_body: ResponseBodyView::new(
+                    exchange.request.recipe_id.clone(),
+                    Arc::clone(&exchange.response),
+                ),
+                hooks: HooksView::new(hooks),
+            },
+            RequestState::AfterResponseHookFailed {
+                exchange,
+                hooks,
+                error,
+                ..
+            } => ExchangePaneContentState::AfterResponseHookFailed {
+                request: RequestView::new(Arc::clone(&exchange.request)),
+                response_headers: ResponseHeadersView::new(Arc::clone(
+                    &exchange.response,
+                )),
+                response_body: ResponseBodyView::new(
+                    exchange.request.recipe_id.clone(),
+                    Arc::clone(&exchange.response),
+                ),
+                hooks: HooksView::new(hooks),
+                _error: Text::from(error.clone()),
+            },
             RequestState::Loading { request, hooks, .. } => {
                 ExchangePaneContentState::Loading {
                     request: RequestView::new(Arc::clone(request)),
@@ -454,7 +484,9 @@ impl Component for ExchangePaneContent {
             | ExchangePaneContentState::Loading { .. }
             | ExchangePaneContentState::LoadingCancelled { .. }
             | ExchangePaneContentState::RequestError { .. } => false,
-            ExchangePaneContentState::Response { .. } => true,
+            ExchangePaneContentState::AfterResponseRunning { .. }
+            | ExchangePaneContentState::AfterResponseHookFailed { .. }
+            | ExchangePaneContentState::Response { .. } => true,
         };
         let selected_tab = self.tabs.selected();
 
@@ -548,6 +580,24 @@ impl Component for ExchangePaneContent {
                 }
                 c
             }
+            ExchangePaneContentState::AfterResponseRunning {
+                request,
+                response_headers,
+                response_body,
+                hooks,
+            }
+            | ExchangePaneContentState::AfterResponseHookFailed {
+                request,
+                response_headers,
+                response_body,
+                hooks,
+                ..
+            } => vec![
+                request.to_child(),
+                response_headers.to_child(),
+                response_body.to_child(),
+                hooks.to_child(),
+            ],
             ExchangePaneContentState::Response {
                 request,
                 response_headers,
@@ -665,6 +715,38 @@ impl Draw for ExchangePaneContent {
                     }
                 }
             }
+            ExchangePaneContentState::AfterResponseRunning {
+                request: _,
+                response_headers,
+                response_body,
+                hooks,
+            } => match selected {
+                Tab::Request => {
+                    canvas.render_widget(
+                        "Response received — running after_response hook",
+                        content_area,
+                    );
+                }
+                Tab::Body => canvas.draw(response_body, (), content_area, true),
+                Tab::Headers => {
+                    canvas.draw(response_headers, (), content_area, true)
+                }
+                Tab::Hooks => canvas.draw(hooks, (), content_area, true),
+            },
+            ExchangePaneContentState::AfterResponseHookFailed {
+                request,
+                response_headers,
+                response_body,
+                hooks,
+                ..
+            } => match selected {
+                Tab::Request => canvas.draw(request, (), content_area, true),
+                Tab::Body => canvas.draw(response_body, (), content_area, true),
+                Tab::Headers => {
+                    canvas.draw(response_headers, (), content_area, true)
+                }
+                Tab::Hooks => canvas.draw(hooks, (), content_area, true),
+            },
             ExchangePaneContentState::Response {
                 request,
                 response_body,
@@ -726,6 +808,19 @@ enum ExchangePaneContentState {
         request: RequestView,
         hooks: Option<HooksView>,
     },
+    AfterResponseRunning {
+        request: RequestView,
+        response_headers: ResponseHeadersView,
+        response_body: ResponseBodyView,
+        hooks: HooksView,
+    },
+    AfterResponseHookFailed {
+        request: RequestView,
+        response_headers: ResponseHeadersView,
+        response_body: ResponseBodyView,
+        hooks: HooksView,
+        _error: Text<'static>,
+    },
     Response {
         request: RequestView,
         response_headers: ResponseHeadersView,
@@ -744,7 +839,9 @@ impl ExchangePaneContentState {
         match self {
             Self::HookRunning { hooks, .. }
             | Self::HookCancelled { hooks, .. }
-            | Self::HookFailed { hooks, .. } => {
+            | Self::HookFailed { hooks, .. }
+            | Self::AfterResponseRunning { hooks, .. }
+            | Self::AfterResponseHookFailed { hooks, .. } => {
                 if let Some(hooks_view) = new_hooks {
                     *hooks = hooks_view;
                 }
@@ -753,7 +850,8 @@ impl ExchangePaneContentState {
             | Self::LoadingCancelled { hooks, .. }
             | Self::Response { hooks, .. }
             | Self::RequestError { hooks, .. } => *hooks = new_hooks,
-            Self::Building | Self::BuildCancelled | Self::BuildError { .. } => {}
+            Self::Building | Self::BuildCancelled | Self::BuildError { .. } => {
+            }
         }
     }
 
@@ -767,6 +865,8 @@ impl ExchangePaneContentState {
             | Self::HookFailed { request, .. }
             | Self::Loading { request, .. }
             | Self::LoadingCancelled { request, .. }
+            | Self::AfterResponseRunning { request, .. }
+            | Self::AfterResponseHookFailed { request, .. }
             | Self::Response { request, .. }
             | Self::RequestError { request, .. } => Some(request),
         }
@@ -774,7 +874,9 @@ impl ExchangePaneContentState {
 
     fn response(&self) -> Option<&ResponseBodyView> {
         match self {
-            Self::Response { response_body, .. } => Some(response_body),
+            Self::AfterResponseRunning { response_body, .. }
+            | Self::AfterResponseHookFailed { response_body, .. }
+            | Self::Response { response_body, .. } => Some(response_body),
             _ => None,
         }
     }
@@ -783,7 +885,9 @@ impl ExchangePaneContentState {
         match self {
             Self::HookRunning { hooks, .. }
             | Self::HookCancelled { hooks, .. }
-            | Self::HookFailed { hooks, .. } => Some(hooks),
+            | Self::HookFailed { hooks, .. }
+            | Self::AfterResponseRunning { hooks, .. }
+            | Self::AfterResponseHookFailed { hooks, .. } => Some(hooks),
             Self::Loading { hooks, .. }
             | Self::LoadingCancelled { hooks, .. }
             | Self::Response { hooks, .. }
@@ -946,5 +1050,111 @@ mod tests {
             KeyCode::Right,
             KeyCode::Right,
         ]);
+    }
+
+    /// After-response hold should keep response body/headers inspectable
+    #[rstest]
+    #[tokio::test]
+    async fn test_after_response_hold_keeps_response_inspectable(
+        mut harness: TestHarness,
+    ) {
+        use slumber_core::http::{Exchange, ResponseRecord};
+
+        let request = Arc::new(RequestRecord::factory((
+            Some("profile1".into()),
+            "recipe1".into(),
+        )));
+        let response = Arc::new(ResponseRecord {
+            id: request.id,
+            status: reqwest::StatusCode::OK,
+            headers: reqwest::header::HeaderMap::new(),
+            body: "hello".into(),
+        });
+        let exchange = Exchange {
+            id: request.id,
+            request: Arc::clone(&request),
+            response,
+            start_time: chrono::Utc::now(),
+            end_time: chrono::Utc::now(),
+        };
+        let hook = slumber_core::collection::Hook {
+            command: vec!["echo".into(), "hold".into()],
+            continue_on_error: false,
+        };
+        let mut exec = HookExecution::running(HookPhase::AfterResponse, &hook);
+        exec.status = HookStatus::Running;
+
+        let state = RequestState::AfterResponseRunning {
+            exchange,
+            hooks: HookRuns {
+                executions: vec![exec],
+            },
+            cancel_token: None,
+        };
+
+        let mut component = TestComponent::new(
+            &mut harness,
+            ExchangePane::new(Some(&state), Some(RecipeNodeType::Recipe)),
+        );
+
+        // Body and Headers tabs should be inspectable while held
+        let _ = component.int(&mut harness).send_keys([KeyCode::Right]); // Body
+        let _ = component.int(&mut harness).send_keys([KeyCode::Right]); // Headers
+        let _ = component.int(&mut harness).send_keys([KeyCode::Right]); // Hooks
+    }
+
+    /// After-response hook failure should keep response inspectable
+    #[rstest]
+    #[tokio::test]
+    async fn test_after_response_hook_failed_keeps_response_inspectable(
+        mut harness: TestHarness,
+    ) {
+        use slumber_core::http::{Exchange, ResponseRecord};
+
+        let request = Arc::new(RequestRecord::factory((
+            Some("profile1".into()),
+            "recipe1".into(),
+        )));
+        let response = Arc::new(ResponseRecord {
+            id: request.id,
+            status: reqwest::StatusCode::OK,
+            headers: reqwest::header::HeaderMap::new(),
+            body: "hello".into(),
+        });
+        let exchange = Exchange {
+            id: request.id,
+            request: Arc::clone(&request),
+            response,
+            start_time: chrono::Utc::now(),
+            end_time: chrono::Utc::now(),
+        };
+        let hook = slumber_core::collection::Hook {
+            command: vec!["sh".into(), "-c".into(), "exit 1".into()],
+            continue_on_error: false,
+        };
+        let mut exec = HookExecution::running(HookPhase::AfterResponse, &hook);
+        exec.status = HookStatus::Failed {
+            exit_code: Some(1),
+            error: None,
+        };
+        exec.end_time = Some(exec.start_time);
+
+        let state = RequestState::AfterResponseHookFailed {
+            exchange,
+            end_time: chrono::Utc::now(),
+            hooks: HookRuns {
+                executions: vec![exec],
+            },
+            error: "After response hook failed: boom".to_owned(),
+        };
+
+        let mut component = TestComponent::new(
+            &mut harness,
+            ExchangePane::new(Some(&state), Some(RecipeNodeType::Recipe)),
+        );
+
+        let _ = component.int(&mut harness).send_keys([KeyCode::Right]); // Body
+        let _ = component.int(&mut harness).send_keys([KeyCode::Right]); // Headers
+        let _ = component.int(&mut harness).send_keys([KeyCode::Right]); // Hooks
     }
 }

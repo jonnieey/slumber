@@ -259,6 +259,12 @@ impl Generate for &RequestStateSummary {
             RequestStateSummary::AfterCompleteRunning { .. } => {
                 "Finalizing hooks...".into()
             }
+            RequestStateSummary::AfterResponseRunning { .. } => {
+                "Response received — running hooks...".into()
+            }
+            RequestStateSummary::AfterResponseHookFailed { .. } => {
+                Span::styled("Hook failed", styles.text.error)
+            }
             RequestStateSummary::Loading { .. } => "Loading...".into(),
             RequestStateSummary::Response(exchange) => {
                 exchange.status.generate()

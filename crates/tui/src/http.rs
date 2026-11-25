@@ -256,6 +256,28 @@ impl RequestStore {
                     cancel_token,
                 }
             }
+            RequestState::AfterResponseRunning {
+                exchange,
+                mut hooks,
+                cancel_token,
+            } => {
+                if let Some(last) = hooks.executions.last_mut() {
+                    if last.start_time == execution.start_time
+                        && last.command == execution.command
+                    {
+                        *last = execution;
+                    } else {
+                        hooks.executions.push(execution);
+                    }
+                } else {
+                    hooks.executions.push(execution);
+                }
+                RequestState::AfterResponseRunning {
+                    exchange,
+                    hooks,
+                    cancel_token,
+                }
+            }
             state => {
                 warn!(
                     request = ?state,
@@ -306,12 +328,23 @@ impl RequestStore {
     ) -> &RequestState {
         self.replace(id, |state| {
             let info = match &state {
-                RequestState::HookFailed { request, start_time, .. }
-                | RequestState::LoadingCancelled { request, start_time, .. }
-                | RequestState::HookCancelled { request, start_time, .. } => {
-                    Some((Arc::clone(request), *start_time))
+                RequestState::HookFailed {
+                    request,
+                    start_time,
+                    ..
                 }
-                RequestState::Response { exchange, .. } => {
+                | RequestState::LoadingCancelled {
+                    request,
+                    start_time,
+                    ..
+                }
+                | RequestState::HookCancelled {
+                    request,
+                    start_time,
+                    ..
+                } => Some((Arc::clone(request), *start_time)),
+                RequestState::AfterResponseHookFailed { exchange, .. }
+                | RequestState::Response { exchange, .. } => {
                     Some((Arc::clone(&exchange.request), exchange.start_time))
                 }
                 RequestState::RequestError { error, .. } => {
@@ -355,6 +388,79 @@ impl RequestStore {
                 if state.hooks().is_some() {
                     state.set_hooks(hooks);
                 }
+                state
+            }
+        })
+    }
+
+    /// Mark a request as having received a response, now waiting for
+    /// after_response hooks to complete before finalization.
+    pub fn start_after_response(
+        &mut self,
+        id: RequestId,
+        exchange: Exchange,
+        hooks: HookRuns,
+        cancel_token: Option<CancellationToken>,
+    ) -> &RequestState {
+        self.replace(id, |state| match state {
+            RequestState::Loading { .. } => {
+                RequestState::AfterResponseRunning {
+                    exchange,
+                    hooks,
+                    cancel_token,
+                }
+            }
+            state => {
+                warn!(
+                    request = ?state,
+                    "Cannot start after_response: not in loading state",
+                );
+                state
+            }
+        })
+    }
+
+    /// After_response hooks succeeded; finalize the response.
+    pub fn finish_after_response(
+        &mut self,
+        id: RequestId,
+        hooks: HookRuns,
+    ) -> &RequestState {
+        self.replace(id, |state| match state {
+            RequestState::AfterResponseRunning { exchange, .. } => {
+                RequestState::Response { exchange, hooks }
+            }
+            mut state => {
+                if state.hooks().is_some() {
+                    state.set_hooks(hooks);
+                }
+                state
+            }
+        })
+    }
+
+    /// After_response hook failed or was cancelled; keep response inspectable.
+    pub fn after_response_hook_failed(
+        &mut self,
+        id: RequestId,
+        hooks: HookRuns,
+        error: String,
+    ) -> &RequestState {
+        let end_time = Utc::now();
+        self.replace(id, |state| match state {
+            RequestState::AfterResponseRunning { exchange, .. } => {
+                RequestState::AfterResponseHookFailed {
+                    exchange,
+                    end_time,
+                    hooks,
+                    error,
+                }
+            }
+            state => {
+                warn!(
+                    request = ?state,
+                    "Cannot mark after_response hook failed: not in after_response state",
+                );
                 state
             }
         })
@@ -464,6 +570,25 @@ impl RequestStore {
                 let mut outcome = *outcome;
                 outcome.set_hooks(hooks);
                 outcome
+            }
+            RequestState::AfterResponseRunning {
+                exchange,
+                mut hooks,
+                cancel_token: Some(cancel_token),
+            } => {
+                cancel_token.cancel();
+                for exec in &mut hooks.executions {
+                    if exec.status.is_running() {
+                        exec.status = slumber_core::http::HookStatus::Cancelled;
+                        exec.end_time = Some(end_time);
+                    }
+                }
+                RequestState::AfterResponseHookFailed {
+                    exchange,
+                    end_time,
+                    hooks,
+                    error: "Hook execution cancelled".to_owned(),
+                }
             }
             RequestState::Loading {
                 request,
@@ -603,6 +728,9 @@ impl RequestStore {
                     cancel_token: Some(_),
                     ..
                 } | RequestState::Loading {
+                    cancel_token: Some(_),
+                    ..
+                } | RequestState::AfterResponseRunning {
                     cancel_token: Some(_),
                     ..
                 }
@@ -859,6 +987,24 @@ pub enum RequestState {
         hooks: HookRuns,
     },
 
+    /// Response received; after_response hooks are holding finalization while
+    /// the user can inspect the response.
+    AfterResponseRunning {
+        exchange: Exchange,
+        hooks: HookRuns,
+        #[cfg_attr(test, partial_eq(skip))]
+        cancel_token: Option<CancellationToken>,
+    },
+
+    /// An after_response hook failed or was cancelled. The response remains
+    /// inspectable/persisted, but the exchange is not a clean success.
+    AfterResponseHookFailed {
+        exchange: Exchange,
+        end_time: DateTime<Utc>,
+        hooks: HookRuns,
+        error: String,
+    },
+
     /// A resolved HTTP response, with all content loaded and ready to be
     /// displayed. This does *not necessarily* have a 2xx/3xx status code, any
     /// received response is considered a "success".
@@ -887,7 +1033,9 @@ impl RequestState {
             | Self::Loading { request, .. }
             | Self::LoadingCancelled { request, .. } => request.id,
             Self::RequestError { error, .. } => error.request.id,
-            Self::Response { exchange, .. } => exchange.id,
+            Self::AfterResponseRunning { exchange, .. }
+            | Self::AfterResponseHookFailed { exchange, .. }
+            | Self::Response { exchange, .. } => exchange.id,
         }
     }
 
@@ -908,7 +1056,9 @@ impl RequestState {
             Self::RequestError { error, .. } => {
                 error.request.profile_id.as_ref()
             }
-            Self::Response { exchange, .. } => {
+            Self::AfterResponseRunning { exchange, .. }
+            | Self::AfterResponseHookFailed { exchange, .. }
+            | Self::Response { exchange, .. } => {
                 exchange.request.profile_id.as_ref()
             }
         }
@@ -927,7 +1077,9 @@ impl RequestState {
             | Self::Loading { request, .. }
             | Self::LoadingCancelled { request, .. } => &request.recipe_id,
             Self::RequestError { error, .. } => &error.request.recipe_id,
-            Self::Response { exchange, .. } => &exchange.request.recipe_id,
+            Self::AfterResponseRunning { exchange, .. }
+            | Self::AfterResponseHookFailed { exchange, .. }
+            | Self::Response { exchange, .. } => &exchange.request.recipe_id,
         }
     }
 
@@ -944,7 +1096,11 @@ impl RequestState {
             | RequestState::AfterCompleteRunning { request, .. }
             | RequestState::Loading { request, .. }
             | RequestState::LoadingCancelled { request, .. } => Some(request),
-            RequestState::Response { exchange, .. } => Some(&exchange.request),
+            RequestState::AfterResponseRunning { exchange, .. }
+            | RequestState::AfterResponseHookFailed { exchange, .. }
+            | RequestState::Response { exchange, .. } => {
+                Some(&exchange.request)
+            }
             RequestState::RequestError { error, .. } => Some(&error.request),
         }
     }
@@ -959,6 +1115,8 @@ impl RequestState {
             | Self::AfterCompleteRunning { hooks, .. }
             | Self::Loading { hooks, .. }
             | Self::LoadingCancelled { hooks, .. }
+            | Self::AfterResponseRunning { hooks, .. }
+            | Self::AfterResponseHookFailed { hooks, .. }
             | Self::Response { hooks, .. }
             | Self::RequestError { hooks, .. } => Some(hooks),
             Self::Building { .. }
@@ -976,6 +1134,8 @@ impl RequestState {
             | Self::AfterCompleteRunning { hooks, .. }
             | Self::Loading { hooks, .. }
             | Self::LoadingCancelled { hooks, .. }
+            | Self::AfterResponseRunning { hooks, .. }
+            | Self::AfterResponseHookFailed { hooks, .. }
             | Self::Response { hooks, .. }
             | Self::RequestError { hooks, .. } => *hooks = new_hooks,
             Self::Building { .. }
@@ -993,6 +1153,10 @@ impl RequestState {
             | Self::AfterCompleteRunning { start_time, .. }
             | Self::Loading { start_time, .. } => RequestMetadata {
                 start_time: *start_time,
+                end_time: None,
+            },
+            Self::AfterResponseRunning { exchange, .. } => RequestMetadata {
+                start_time: exchange.start_time,
                 end_time: None,
             },
 
@@ -1020,6 +1184,12 @@ impl RequestState {
                 start_time: *start_time,
                 end_time: Some(*end_time),
             },
+            Self::AfterResponseHookFailed {
+                exchange, end_time, ..
+            } => RequestMetadata {
+                start_time: exchange.start_time,
+                end_time: Some(*end_time),
+            },
             Self::BuildError { error } => RequestMetadata {
                 start_time: error.start_time,
                 end_time: Some(error.end_time),
@@ -1041,10 +1211,14 @@ impl RequestState {
     /// been received, or the request failed.
     pub fn response_metadata(&self) -> Option<ResponseMetadata> {
         match self {
-            RequestState::Response { exchange, .. } => Some(ResponseMetadata {
-                status: exchange.response.status,
-                size: exchange.response.body.size(),
-            }),
+            RequestState::AfterResponseRunning { exchange, .. }
+            | RequestState::AfterResponseHookFailed { exchange, .. }
+            | RequestState::Response { exchange, .. } => {
+                Some(ResponseMetadata {
+                    status: exchange.response.status,
+                    size: exchange.response.body.size(),
+                })
+            }
             RequestState::AfterCompleteRunning { outcome, .. } => {
                 outcome.response_metadata()
             }
@@ -1136,6 +1310,15 @@ pub enum RequestStateSummary {
         start_time: DateTime<Utc>,
         end_time: DateTime<Utc>,
     },
+    AfterResponseRunning {
+        id: RequestId,
+        start_time: DateTime<Utc>,
+    },
+    AfterResponseHookFailed {
+        id: RequestId,
+        start_time: DateTime<Utc>,
+        end_time: DateTime<Utc>,
+    },
     Response(ExchangeSummary),
     RequestError {
         id: RequestId,
@@ -1156,6 +1339,8 @@ impl RequestStateSummary {
             | Self::AfterCompleteRunning { id, .. }
             | Self::Loading { id, .. }
             | Self::LoadingCancelled { id, .. }
+            | Self::AfterResponseRunning { id, .. }
+            | Self::AfterResponseHookFailed { id, .. }
             | Self::RequestError { id, .. } => *id,
             Self::Response(exchange) => exchange.id,
         }
@@ -1174,6 +1359,8 @@ impl RequestStateSummary {
             | Self::AfterCompleteRunning { start_time, .. }
             | Self::Loading { start_time, .. }
             | Self::LoadingCancelled { start_time, .. }
+            | Self::AfterResponseRunning { start_time, .. }
+            | Self::AfterResponseHookFailed { start_time, .. }
             | Self::RequestError { start_time, .. } => *start_time,
             Self::Response(exchange) => exchange.start_time,
         }
@@ -1187,7 +1374,10 @@ impl RequestStateSummary {
             Self::Building { start_time, .. }
             | Self::HookRunning { start_time, .. }
             | Self::AfterCompleteRunning { start_time, .. }
-            | Self::Loading { start_time, .. } => Utc::now() - start_time,
+            | Self::Loading { start_time, .. }
+            | Self::AfterResponseRunning { start_time, .. } => {
+                Utc::now() - start_time
+            }
 
             // Error states
             Self::BuildCancelled {
@@ -1211,6 +1401,11 @@ impl RequestStateSummary {
                 ..
             }
             | Self::LoadingCancelled {
+                start_time,
+                end_time,
+                ..
+            }
+            | Self::AfterResponseHookFailed {
                 start_time,
                 end_time,
                 ..
@@ -1301,6 +1496,21 @@ impl From<&RequestState> for RequestStateSummary {
             } => Self::LoadingCancelled {
                 id: request.id,
                 start_time: *start_time,
+                end_time: *end_time,
+            },
+            RequestState::AfterResponseRunning { exchange, .. } => {
+                Self::AfterResponseRunning {
+                    id: exchange.id,
+                    start_time: exchange.start_time,
+                }
+            }
+            RequestState::AfterResponseHookFailed {
+                exchange,
+                end_time,
+                ..
+            } => Self::AfterResponseHookFailed {
+                id: exchange.id,
+                start_time: exchange.start_time,
                 end_time: *end_time,
             },
             RequestState::Response { exchange, .. } => {

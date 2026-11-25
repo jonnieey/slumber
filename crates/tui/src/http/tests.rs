@@ -543,12 +543,11 @@ fn create_exchange(
     exchange
 }
 
-
 /// after_complete should preserve the original terminal outcome and merge hooks
 #[rstest]
 fn test_after_complete_preserves_outcome(mut store: RequestStore) {
-    use slumber_core::http::{HookExecution, HookPhase, HookRuns, HookStatus};
     use slumber_core::collection::Hook;
+    use slumber_core::http::{HookExecution, HookPhase, HookRuns, HookStatus};
 
     let profile_id = ProfileId::factory(());
     let recipe_id = RecipeId::factory(());
@@ -584,15 +583,13 @@ fn test_after_complete_preserves_outcome(mut store: RequestStore) {
 /// Hook failure before send should be represented as HookFailed with hooks
 #[rstest]
 fn test_hook_failed_state_preserves_hooks(mut store: RequestStore) {
-    use slumber_core::http::{HookExecution, HookPhase, HookRuns, HookStatus};
     use slumber_core::collection::Hook;
+    use slumber_core::http::{HookExecution, HookPhase, HookRuns, HookStatus};
 
     let profile_id = ProfileId::factory(());
     let recipe_id = RecipeId::factory(());
-    let request = Arc::new(RequestRecord::factory((
-        Some(profile_id),
-        recipe_id,
-    )));
+    let request =
+        Arc::new(RequestRecord::factory((Some(profile_id), recipe_id)));
     let request_id = request.id;
     store.requests.insert(
         request_id,
@@ -625,10 +622,196 @@ fn test_hook_failed_state_preserves_hooks(mut store: RequestStore) {
             .to_owned(),
     );
     match state {
-        RequestState::HookFailed { hooks: h, error, .. } => {
+        RequestState::HookFailed {
+            hooks: h, error, ..
+        } => {
             assert_eq!(h, &hooks);
             assert!(error.contains("Blocked before send"));
         }
         other => panic!("unexpected state: {other:?}"),
     }
+}
+
+/// after_response success should finalize to a normal Response
+#[rstest]
+fn test_after_response_success_finalizes(mut store: RequestStore) {
+    use slumber_core::collection::Hook;
+    use slumber_core::http::{HookExecution, HookPhase, HookRuns, HookStatus};
+
+    let profile_id = ProfileId::factory(());
+    let recipe_id = RecipeId::factory(());
+    let exchange = create_exchange(&store, Some(&profile_id), Some(&recipe_id));
+    let request_id = exchange.id;
+    store.requests.insert(
+        request_id,
+        RequestState::Loading {
+            request: Arc::clone(&exchange.request),
+            start_time: exchange.start_time,
+            hooks: HookRuns::default(),
+            cancel_token: None,
+        },
+    );
+
+    let hook = Hook {
+        command: vec!["echo".into(), "ok".into()],
+        continue_on_error: false,
+    };
+    let mut exec = HookExecution::running(HookPhase::AfterResponse, &hook);
+    exec.status = HookStatus::Success;
+    exec.end_time = Some(exec.start_time);
+    let hooks = HookRuns {
+        executions: vec![exec.clone()],
+    };
+
+    let state = store.start_after_response(
+        request_id,
+        exchange.clone(),
+        HookRuns::default(),
+        None,
+    );
+    assert!(matches!(state, RequestState::AfterResponseRunning { .. }));
+    assert!(state.response_metadata().is_some());
+
+    let state = store.finish_after_response(request_id, hooks.clone());
+    match state {
+        RequestState::Response {
+            exchange: ex,
+            hooks: h,
+        } => {
+            assert_eq!(ex.id, request_id);
+            assert_eq!(h, &hooks);
+        }
+        other => panic!("unexpected state: {other:?}"),
+    }
+}
+
+/// after_response hook failure should keep response inspectable
+#[rstest]
+fn test_after_response_failure_keeps_response_inspectable(
+    mut store: RequestStore,
+) {
+    use slumber_core::collection::Hook;
+    use slumber_core::http::{HookExecution, HookPhase, HookRuns, HookStatus};
+
+    let profile_id = ProfileId::factory(());
+    let recipe_id = RecipeId::factory(());
+    let exchange = create_exchange(&store, Some(&profile_id), Some(&recipe_id));
+    let request_id = exchange.id;
+    store.requests.insert(
+        request_id,
+        RequestState::Loading {
+            request: Arc::clone(&exchange.request),
+            start_time: exchange.start_time,
+            hooks: HookRuns::default(),
+            cancel_token: None,
+        },
+    );
+
+    let hook = Hook {
+        command: vec!["sh".into(), "-c".into(), "exit 1".into()],
+        continue_on_error: false,
+    };
+    let mut exec = HookExecution::running(HookPhase::AfterResponse, &hook);
+    exec.status = HookStatus::Failed {
+        exit_code: Some(1),
+        error: None,
+    };
+    exec.end_time = Some(exec.start_time);
+    let hooks = HookRuns {
+        executions: vec![exec],
+    };
+
+    store.start_after_response(request_id, exchange, HookRuns::default(), None);
+    let state = store.after_response_hook_failed(
+        request_id,
+        hooks.clone(),
+        "After response hook failed: boom".to_owned(),
+    );
+    match state {
+        RequestState::AfterResponseHookFailed {
+            hooks: h, error, ..
+        } => {
+            assert_eq!(h, &hooks);
+            assert!(error.contains("boom"));
+        }
+        other => panic!("unexpected state: {other:?}"),
+    }
+    assert!(state.response_metadata().is_some());
+    assert!(state.request().is_some());
+}
+
+/// after_response cancellation should keep response inspectable
+#[rstest]
+#[tokio::test]
+async fn test_after_response_cancel_keeps_response_inspectable(
+    mut store: RequestStore,
+) {
+    use slumber_core::collection::Hook;
+    use slumber_core::http::{HookExecution, HookPhase, HookRuns, HookStatus};
+
+    let profile_id = ProfileId::factory(());
+    let recipe_id = RecipeId::factory(());
+    let exchange = create_exchange(&store, Some(&profile_id), Some(&recipe_id));
+    let request_id = exchange.id;
+
+    let cancel_token = CancellationToken::new();
+    let hook = Hook {
+        command: vec!["sleep".into(), "10".into()],
+        continue_on_error: false,
+    };
+    let mut exec = HookExecution::running(HookPhase::AfterResponse, &hook);
+    exec.status = HookStatus::Running;
+    let hooks = HookRuns {
+        executions: vec![exec],
+    };
+
+    store.requests.insert(
+        request_id,
+        RequestState::AfterResponseRunning {
+            exchange,
+            hooks,
+            cancel_token: Some(cancel_token),
+        },
+    );
+
+    let state = store.cancel(request_id);
+    match state {
+        RequestState::AfterResponseHookFailed { hooks, error, .. } => {
+            assert_eq!(error, "Hook execution cancelled");
+            assert!(matches!(
+                hooks.executions[0].status,
+                HookStatus::Cancelled
+            ));
+        }
+        other => panic!("unexpected state: {other:?}"),
+    }
+    assert!(state.response_metadata().is_some());
+    assert!(state.request().is_some());
+}
+
+/// Transport errors with no response should not enter after_response
+#[rstest]
+#[tokio::test]
+async fn test_request_error_has_no_after_response(mut store: RequestStore) {
+    let exchange = Exchange::factory(());
+    let id = exchange.id;
+    let profile_id = &exchange.request.profile_id;
+    let recipe_id = &exchange.request.recipe_id;
+
+    store.start(id, profile_id.clone(), recipe_id.clone(), None);
+    store.loading(Arc::clone(&exchange.request));
+    let error = reqwest::get("fake").await.unwrap_err();
+    store.request_error(
+        RequestError {
+            error,
+            request: exchange.request,
+            start_time: Utc::now(),
+            end_time: Utc::now(),
+        }
+        .into(),
+    );
+
+    let state = store.get(id).unwrap();
+    assert!(matches!(state, RequestState::RequestError { .. }));
+    assert!(state.response_metadata().is_none());
 }

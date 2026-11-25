@@ -34,8 +34,9 @@ use slumber_core::{
     collection::{Collection, CollectionFile, ProfileId, RecipeId},
     database::{CollectionDatabase, Database},
     http::{
-        HookRunContext, HttpEngine, RequestId, RequestSeed, RequestTicket,
-        run_after_complete_hooks, run_before_send_hooks, HookOutcome,
+        HookOutcome, HookRunContext, HttpEngine, RequestId, RequestSeed,
+        RequestTicket, run_after_complete_hooks, run_after_response_hooks,
+        run_before_send_hooks,
     },
     render::{Prompter, TemplateContext},
 };
@@ -474,6 +475,39 @@ where
                     .id();
                 RequestDisposition::Change(id)
             }
+            HttpMessage::AfterResponseRunning {
+                exchange,
+                hooks,
+                cancel_token,
+            } => {
+                let id = exchange.id;
+                let id = self
+                    .state
+                    .request_store
+                    .start_after_response(id, exchange, hooks, cancel_token)
+                    .id();
+                RequestDisposition::Change(id)
+            }
+            HttpMessage::AfterResponseFinished { request_id, hooks } => {
+                let id = self
+                    .state
+                    .request_store
+                    .finish_after_response(request_id, hooks)
+                    .id();
+                RequestDisposition::Change(id)
+            }
+            HttpMessage::AfterResponseHookFailed {
+                request_id,
+                hooks,
+                error,
+            } => {
+                let id = self
+                    .state
+                    .request_store
+                    .after_response_hook_failed(request_id, hooks, error)
+                    .id();
+                RequestDisposition::Change(id)
+            }
             HttpMessage::Loading(request) => {
                 let id = self.state.request_store.loading(request).id();
                 RequestDisposition::Change(id)
@@ -611,56 +645,59 @@ where
 
             let request = Arc::clone(ticket.record());
             let request_id = request.id;
-            let hook_lifecycle_started =
-                !hooks.before_send.is_empty() || !hooks.after_complete.is_empty();
+            let hook_lifecycle_started = !hooks.before_send.is_empty()
+                || !hooks.after_response.is_empty()
+                || !hooks.after_complete.is_empty();
             let mut hook_runs = slumber_core::http::HookRuns::default();
 
-            let run_after_complete = |hook_runs: slumber_core::http::HookRuns,
-                                      outcome: HookOutcome,
-                                      hooks: slumber_core::collection::RecipeHooks,
-                                      collection_root: std::path::PathBuf,
-                                      request: Arc<slumber_core::http::RequestRecord>,
-                                      messages_tx: MessageSender,
-                                      cancel: CancellationToken| async move {
-                if hooks.after_complete.is_empty() {
-                    return hook_runs;
-                }
-                let request_id = request.id;
-                messages_tx.send(HttpMessage::AfterCompleteRunning {
-                    request_id,
-                    hooks: hook_runs.clone(),
-                    cancel_token: Some(cancel.clone()),
-                });
-                let result = run_after_complete_hooks(
-                    &hooks,
-                    slumber_core::http::HookRunContext {
-                        collection_root: &collection_root,
-                        request: &request,
-                    },
-                    &outcome,
-                    &cancel,
-                    {
-                        let messages_tx = messages_tx.clone();
-                        move |execution| {
-                            messages_tx.send(HttpMessage::HookUpdate {
-                                request_id,
-                                execution,
-                            });
-                        }
-                    },
-                )
-                .await;
-                let mut final_hooks = hook_runs;
-                final_hooks.executions.extend(result.executions);
-                messages_tx.send(HttpMessage::AfterCompleteFinished {
-                    request_id,
-                    hooks: final_hooks.clone(),
-                });
-                final_hooks
-            };
+            let run_after_complete =
+                |hook_runs: slumber_core::http::HookRuns,
+                 outcome: HookOutcome,
+                 hooks: slumber_core::collection::RecipeHooks,
+                 collection_root: std::path::PathBuf,
+                 request: Arc<slumber_core::http::RequestRecord>,
+                 messages_tx: MessageSender,
+                 cancel: CancellationToken| async move {
+                    if hooks.after_complete.is_empty() {
+                        return hook_runs;
+                    }
+                    let request_id = request.id;
+                    messages_tx.send(HttpMessage::AfterCompleteRunning {
+                        request_id,
+                        hooks: hook_runs.clone(),
+                        cancel_token: Some(cancel.clone()),
+                    });
+                    let result = run_after_complete_hooks(
+                        &hooks,
+                        slumber_core::http::HookRunContext {
+                            collection_root: &collection_root,
+                            request: &request,
+                        },
+                        &outcome,
+                        &cancel,
+                        {
+                            let messages_tx = messages_tx.clone();
+                            move |execution| {
+                                messages_tx.send(HttpMessage::HookUpdate {
+                                    request_id,
+                                    execution,
+                                });
+                            }
+                        },
+                    )
+                    .await;
+                    let mut final_hooks = hook_runs;
+                    final_hooks.executions.extend(result.executions);
+                    messages_tx.send(HttpMessage::AfterCompleteFinished {
+                        request_id,
+                        hooks: final_hooks.clone(),
+                    });
+                    final_hooks
+                };
 
             if !hooks.before_send.is_empty() {
-                messages_tx.send(HttpMessage::HookRunning(Arc::clone(&request)));
+                messages_tx
+                    .send(HttpMessage::HookRunning(Arc::clone(&request)));
                 let hook_result = run_before_send_hooks(
                     &hooks,
                     HookRunContext {
@@ -697,8 +734,7 @@ where
                     return;
                 }
                 if let Some(error) = hook_result.abort_error {
-                    let blocked_error =
-                        format!("Blocked before send: {error}");
+                    let blocked_error = format!("Blocked before send: {error}");
                     messages_tx.send(HttpMessage::HookFailed {
                         request_id,
                         hooks: hook_runs.clone(),
@@ -748,24 +784,116 @@ where
 
             match &result {
                 Ok(exchange) => {
-                    messages_tx.send(HttpMessage::Complete(Ok(exchange.clone())));
-                    if hook_lifecycle_started {
-                        let _ = run_after_complete(
-                            hook_runs,
-                            HookOutcome::Success {
+                    if hooks.after_response.is_empty() {
+                        messages_tx
+                            .send(HttpMessage::Complete(Ok(exchange.clone())));
+                        if hook_lifecycle_started {
+                            let _ = run_after_complete(
+                                hook_runs,
+                                HookOutcome::Success {
+                                    status: exchange.response.status.as_u16(),
+                                },
+                                hooks,
+                                collection_root,
+                                request,
+                                messages_tx,
+                                task_cancel,
+                            )
+                            .await;
+                        }
+                    } else {
+                        messages_tx.send(HttpMessage::AfterResponseRunning {
+                            exchange: exchange.clone(),
+                            hooks: hook_runs.clone(),
+                            cancel_token: Some(task_cancel.clone()),
+                        });
+                        let hook_result = run_after_response_hooks(
+                            &hooks,
+                            HookRunContext {
+                                collection_root: &collection_root,
+                                request: &request,
+                            },
+                            &HookOutcome::Success {
                                 status: exchange.response.status.as_u16(),
                             },
-                            hooks,
-                            collection_root,
-                            request,
-                            messages_tx,
-                            task_cancel,
+                            &task_cancel,
+                            {
+                                let messages_tx = messages_tx.clone();
+                                move |execution| {
+                                    messages_tx.send(HttpMessage::HookUpdate {
+                                        request_id,
+                                        execution,
+                                    });
+                                }
+                            },
                         )
                         .await;
+                        hook_runs.executions.extend(hook_result.executions);
+
+                        if hook_result.cancelled {
+                            let error = "Hook execution cancelled".to_owned();
+                            messages_tx.send(
+                                HttpMessage::AfterResponseHookFailed {
+                                    request_id,
+                                    hooks: hook_runs.clone(),
+                                    error: error.clone(),
+                                },
+                            );
+                            let _ = run_after_complete(
+                                hook_runs,
+                                HookOutcome::Cancelled,
+                                hooks,
+                                collection_root,
+                                request,
+                                messages_tx,
+                                task_cancel,
+                            )
+                            .await;
+                        } else if let Some(error) = hook_result.abort_error {
+                            let error =
+                                format!("After response hook failed: {error}");
+                            messages_tx.send(
+                                HttpMessage::AfterResponseHookFailed {
+                                    request_id,
+                                    hooks: hook_runs.clone(),
+                                    error: error.clone(),
+                                },
+                            );
+                            let _ = run_after_complete(
+                                hook_runs,
+                                HookOutcome::AfterResponseFailed { error },
+                                hooks,
+                                collection_root,
+                                request,
+                                messages_tx,
+                                task_cancel,
+                            )
+                            .await;
+                        } else {
+                            messages_tx.send(
+                                HttpMessage::AfterResponseFinished {
+                                    request_id,
+                                    hooks: hook_runs.clone(),
+                                },
+                            );
+                            let _ = run_after_complete(
+                                hook_runs,
+                                HookOutcome::Success {
+                                    status: exchange.response.status.as_u16(),
+                                },
+                                hooks,
+                                collection_root,
+                                request,
+                                messages_tx,
+                                task_cancel,
+                            )
+                            .await;
+                        }
                     }
                 }
                 Err(error) => {
-                    messages_tx.send(HttpMessage::Complete(Err(Arc::clone(error))));
+                    messages_tx
+                        .send(HttpMessage::Complete(Err(Arc::clone(error))));
                     if hook_lifecycle_started {
                         let _ = run_after_complete(
                             hook_runs,

@@ -263,6 +263,8 @@ impl DeserializeYaml for RecipeHooks {
         let hooks = Self {
             before_send: deserializer
                 .get(Field::new("before_send").opt(), source_map)?,
+            after_response: deserializer
+                .get(Field::new("after_response").opt(), source_map)?,
             after_complete: deserializer
                 .get(Field::new("after_complete").opt(), source_map)?,
         };

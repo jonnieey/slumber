@@ -27,6 +27,7 @@ const MAX_INLINE_BODY_BYTES: usize = 16 * 1024;
 #[serde(rename_all = "snake_case")]
 pub enum HookPhase {
     BeforeSend,
+    AfterResponse,
     AfterComplete,
 }
 
@@ -34,6 +35,7 @@ impl HookPhase {
     pub fn label(self) -> &'static str {
         match self {
             Self::BeforeSend => "BEFORE_SEND",
+            Self::AfterResponse => "AFTER_RESPONSE",
             Self::AfterComplete => "AFTER_COMPLETE",
         }
     }
@@ -44,23 +46,15 @@ impl HookPhase {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HookOutcome {
     /// Request completed with an HTTP response.
-    Success {
-        status: u16,
-    },
+    Success { status: u16 },
     /// Request failed during transport/send/receive.
-    RequestError {
-        error: String,
-    },
+    RequestError { error: String },
     /// Request was cancelled by the user.
     Cancelled,
     /// A before_send hook blocked the request.
-    BeforeSendFailed {
-        error: String,
-    },
+    BeforeSendFailed { error: String },
     /// An after_response hook failed or was cancelled.
-    AfterResponseFailed {
-        error: String,
-    },
+    AfterResponseFailed { error: String },
 }
 
 /// Lifecycle status of a hook execution
@@ -211,6 +205,125 @@ pub async fn run_before_send_hooks(
             cancel,
             HookPhase::BeforeSend,
             None,
+        )
+        .await;
+
+        match result {
+            Ok(output) => {
+                let status = if output.success {
+                    HookStatus::Success
+                } else {
+                    HookStatus::Failed {
+                        exit_code: output.exit_code,
+                        error: None,
+                    }
+                };
+                let failed = status.is_failure();
+                exec.finish(status, output.stdout, output.stderr);
+                on_update(exec.clone());
+                executions.push(exec);
+
+                if failed && !hook.continue_on_error {
+                    let abort_error =
+                        format_hook_failure(executions.last().unwrap());
+                    return HookPhaseResult {
+                        executions,
+                        abort_error: Some(abort_error),
+                        cancelled: false,
+                    };
+                }
+            }
+            Err(RunHookError::Cancelled) => {
+                exec.finish(
+                    HookStatus::Cancelled,
+                    CapturedOutput::empty(),
+                    CapturedOutput::empty(),
+                );
+                on_update(exec.clone());
+                executions.push(exec);
+                return HookPhaseResult {
+                    executions,
+                    abort_error: Some("Hook execution cancelled".to_owned()),
+                    cancelled: true,
+                };
+            }
+            Err(RunHookError::Io(error)) => {
+                let failed = !hook.continue_on_error;
+                exec.finish(
+                    HookStatus::Failed {
+                        exit_code: None,
+                        error: Some(error.to_string()),
+                    },
+                    CapturedOutput::empty(),
+                    CapturedOutput::empty(),
+                );
+                on_update(exec.clone());
+                executions.push(exec);
+                if failed {
+                    let abort_error =
+                        format_hook_failure(executions.last().unwrap());
+                    return HookPhaseResult {
+                        executions,
+                        abort_error: Some(abort_error),
+                        cancelled: false,
+                    };
+                }
+            }
+        }
+    }
+
+    HookPhaseResult {
+        executions,
+        abort_error: None,
+        cancelled: false,
+    }
+}
+
+/// Run all after_response hooks for a recipe. Calls `on_update` after each hook
+/// starts and after it completes. These hooks gate finalization: a failure
+/// aborts the phase unless `continue_on_error` is set.
+pub async fn run_after_response_hooks(
+    hooks: &RecipeHooks,
+    context: HookRunContext<'_>,
+    outcome: &HookOutcome,
+    cancel: &CancellationToken,
+    mut on_update: impl FnMut(HookExecution),
+) -> HookPhaseResult {
+    let mut executions = Vec::new();
+    for hook in &hooks.after_response {
+        if cancel.is_cancelled() {
+            let mut exec =
+                HookExecution::running(HookPhase::AfterResponse, hook);
+            exec.finish(
+                HookStatus::Cancelled,
+                CapturedOutput::empty(),
+                CapturedOutput::empty(),
+            );
+            on_update(exec.clone());
+            executions.push(exec);
+            return HookPhaseResult {
+                executions,
+                abort_error: Some("Hook execution cancelled".to_owned()),
+                cancelled: true,
+            };
+        }
+
+        let mut exec = HookExecution::running(HookPhase::AfterResponse, hook);
+        on_update(exec.clone());
+
+        let payload = build_hook_payload(
+            context.request,
+            hook,
+            HookPhase::AfterResponse,
+            Some(outcome),
+        );
+        let result = run_single_hook(
+            hook,
+            context.collection_root,
+            &payload,
+            cancel,
+            HookPhase::AfterResponse,
+            Some(outcome),
         )
         .await;
 
@@ -800,6 +913,7 @@ mod tests {
                 ],
                 continue_on_error: false,
             }],
+            after_response: vec![],
             after_complete: vec![],
         };
         let request = request_record();
@@ -832,6 +946,7 @@ mod tests {
                 command: vec!["sh".into(), "-c".into(), "exit 7".into()],
                 continue_on_error: false,
             }],
+            after_response: vec![],
             after_complete: vec![],
         };
         let request = request_record();
@@ -871,6 +986,7 @@ mod tests {
                     continue_on_error: false,
                 },
             ],
+            after_response: vec![],
             after_complete: vec![],
         };
         let request = request_record();
@@ -901,6 +1017,7 @@ mod tests {
     ) {
         let hooks = RecipeHooks {
             before_send: vec![],
+            after_response: vec![],
             after_complete: vec![Hook {
                 command: vec![
                     "sh".into(),
@@ -945,6 +1062,7 @@ mod tests {
     ) {
         let hooks = RecipeHooks {
             before_send: vec![],
+            after_response: vec![],
             after_complete: vec![Hook {
                 command: vec![
                     "sh".into(),
@@ -973,10 +1091,7 @@ mod tests {
         assert!(result.abort_error.is_none());
         let exec = &result.executions[0];
         assert_eq!(exec.status, HookStatus::Success);
-        assert_eq!(
-            exec.stdout.as_ref(),
-            b"before_send_failed|boom"
-        );
+        assert_eq!(exec.stdout.as_ref(), b"before_send_failed|boom");
     }
 
     #[rstest]
@@ -984,6 +1099,7 @@ mod tests {
     async fn test_run_after_complete_continue_on_error(temp_dir: TempDir) {
         let hooks = RecipeHooks {
             before_send: vec![],
+            after_response: vec![],
             after_complete: vec![
                 Hook {
                     command: vec!["sh".into(), "-c".into(), "exit 2".into()],
@@ -1025,13 +1141,18 @@ mod tests {
     async fn test_run_after_complete_failure_gates_phase(temp_dir: TempDir) {
         let hooks = RecipeHooks {
             before_send: vec![],
+            after_response: vec![],
             after_complete: vec![
                 Hook {
                     command: vec!["sh".into(), "-c".into(), "exit 3".into()],
                     continue_on_error: false,
                 },
                 Hook {
-                    command: vec!["sh".into(), "-c".into(), "printf never".into()],
+                    command: vec![
+                        "sh".into(),
+                        "-c".into(),
+                        "printf never".into(),
+                    ],
                     continue_on_error: false,
                 },
             ],
@@ -1061,5 +1182,43 @@ mod tests {
                 error: None
             }
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_run_after_response_success(temp_dir: TempDir) {
+        let hooks = RecipeHooks {
+            before_send: vec![],
+            after_response: vec![Hook {
+                command: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "printf '%s' \"$SLUMBER_HOOK_PHASE|$SLUMBER_HOOK_OUTCOME_TYPE|$SLUMBER_HOOK_OUTCOME_STATUS\"".into(),
+                ],
+                continue_on_error: false,
+            }],
+            after_complete: vec![],
+        };
+        let request = request_record();
+        let outcome = HookOutcome::Success { status: 200 };
+        let result = run_after_response_hooks(
+            &hooks,
+            HookRunContext {
+                collection_root: &temp_dir,
+                request: &request,
+            },
+            &outcome,
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+        assert!(result.abort_error.is_none());
+        assert!(!result.cancelled);
+        assert_eq!(result.executions.len(), 1);
+        let exec = &result.executions[0];
+        assert_eq!(exec.phase, HookPhase::AfterResponse);
+        assert_eq!(exec.status, HookStatus::Success);
+        assert_eq!(exec.stdout.as_ref(), b"AFTER_RESPONSE|success|200");
     }
 }

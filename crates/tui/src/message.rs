@@ -205,6 +205,23 @@ pub enum HttpMessage {
         request_id: RequestId,
         hooks: HookRuns,
     },
+    /// Response received; after_response hooks are holding finalization
+    AfterResponseRunning {
+        exchange: Exchange,
+        hooks: HookRuns,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+    },
+    /// After_response hooks finished successfully; finalize response
+    AfterResponseFinished {
+        request_id: RequestId,
+        hooks: HookRuns,
+    },
+    /// After_response hook failed or was cancelled; response remains inspectable
+    AfterResponseHookFailed {
+        request_id: RequestId,
+        hooks: HookRuns,
+        error: String,
+    },
     /// Request was sent and we're now waiting on a response
     Loading(Arc<RequestRecord>),
     /// The HTTP request either succeeded or failed. We don't need to store the
