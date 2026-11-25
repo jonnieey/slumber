@@ -163,3 +163,54 @@ fn format_duration(duration: Duration) -> String {
         format!("{:.2}s", duration.as_secs_f64())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::test_util::{TestHarness, harness};
+    use rstest::rstest;
+    use slumber_core::{
+        collection::Hook,
+        http::{HookExecution, HookPhase, HookRuns, HookStatus},
+    };
+
+    /// Rendered hook view should include phase, command, status, duration,
+    /// stdout/stderr, and truncation markers.
+    #[rstest]
+    #[tokio::test]
+    async fn test_hooks_view_renders_metadata_and_truncation(
+        _harness: TestHarness,
+    ) {
+        let hook = Hook {
+            command: vec!["sh".into(), "-c".into(), "echo hi".into()],
+            continue_on_error: false,
+        };
+        let mut exec = HookExecution::running(HookPhase::BeforeSend, &hook);
+        exec.status = HookStatus::Failed {
+            exit_code: Some(2),
+            error: None,
+        };
+        exec.end_time = Some(exec.start_time);
+        exec.stdout = b"hello\n".to_vec().into();
+        exec.stderr = b"oops\n".to_vec().into();
+        exec.stdout_truncated = true;
+
+        let runs = HookRuns {
+            executions: vec![exec],
+        };
+        let text = build_hooks_text(&runs);
+        let rendered: String = text
+            .lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(rendered.contains("BEFORE_SEND"));
+        assert!(rendered.contains("sh -c echo hi"));
+        assert!(rendered.contains("FAILED (exit 2)"));
+        assert!(rendered.contains("hello"));
+        assert!(rendered.contains("oops"));
+        assert!(rendered.contains("[truncated]"));
+    }
+}

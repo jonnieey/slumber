@@ -535,3 +535,139 @@ fn test_commands_max_history_size(request_db: RequestDb) {
         Some("command 1")
     );
 }
+
+/// Hook executions round-trip through the DB with all phases, statuses, and
+/// truncation metadata preserved.
+#[rstest]
+fn test_hook_executions_round_trip(collection_file: CollectionFile) {
+    use crate::{
+        collection::Hook,
+        http::{HookExecution, HookPhase, HookRuns, HookStatus},
+    };
+    use bytes::Bytes;
+    use chrono::Utc;
+
+    let database = Database::factory(());
+    let collection = database.into_collection(&collection_file).unwrap();
+
+    let request_id = RequestId::new();
+    let hook = Hook {
+        command: vec!["sh".into(), "-c".into(), "echo hi".into()],
+        continue_on_error: true,
+    };
+    let start = Utc::now();
+    let end = start + chrono::Duration::milliseconds(42);
+
+    let mut before = HookExecution::running(HookPhase::BeforeSend, &hook);
+    before.status = HookStatus::Success;
+    before.start_time = start;
+    before.end_time = Some(end);
+    before.stdout = Bytes::from_static(b"out");
+    before.stderr = Bytes::from_static(b"err");
+    before.stdout_truncated = true;
+    before.stderr_truncated = false;
+
+    let mut after_response =
+        HookExecution::running(HookPhase::AfterResponse, &hook);
+    after_response.status = HookStatus::Failed {
+        exit_code: Some(7),
+        error: Some("boom".to_owned()),
+    };
+    after_response.start_time = end;
+    after_response.end_time = Some(end + chrono::Duration::milliseconds(1));
+    after_response.stdout = Bytes::from_static(b"");
+    after_response.stderr = Bytes::from_static(b"bad");
+
+    let mut after_complete =
+        HookExecution::running(HookPhase::AfterComplete, &hook);
+    after_complete.status = HookStatus::Cancelled;
+    after_complete.start_time = end;
+    after_complete.end_time = Some(end + chrono::Duration::milliseconds(2));
+
+    let runs = HookRuns {
+        executions: vec![before, after_response, after_complete],
+    };
+
+    collection
+        .insert_hook_executions(request_id, &runs)
+        .unwrap();
+    let loaded = collection.get_hook_executions(request_id).unwrap();
+
+    assert_eq!(loaded, runs);
+}
+
+/// Hook output is capped per stream on persistence and truncation is recorded.
+#[rstest]
+fn test_hook_executions_output_cap_and_truncation(
+    collection_file: CollectionFile,
+) {
+    use crate::{
+        collection::Hook,
+        http::{HookExecution, HookPhase, HookRuns, HookStatus},
+    };
+    use bytes::Bytes;
+    use chrono::Utc;
+
+    let database = Database::factory(());
+    let collection = database.into_collection(&collection_file).unwrap();
+
+    let request_id = RequestId::new();
+    let hook = Hook {
+        command: vec!["echo".into()],
+        continue_on_error: false,
+    };
+    let mut exec = HookExecution::running(HookPhase::BeforeSend, &hook);
+    exec.status = HookStatus::Success;
+    exec.start_time = Utc::now();
+    exec.end_time = Some(exec.start_time);
+    exec.stdout = Bytes::from(vec![b'a'; 70 * 1024]);
+    exec.stderr = Bytes::from(vec![b'b'; 10]);
+    exec.stdout_truncated = false;
+    exec.stderr_truncated = false;
+
+    let runs = HookRuns {
+        executions: vec![exec],
+    };
+    collection
+        .insert_hook_executions(request_id, &runs)
+        .unwrap();
+    let loaded = collection.get_hook_executions(request_id).unwrap();
+
+    let loaded_exec = &loaded.executions[0];
+    assert_eq!(loaded_exec.stdout.len(), 64 * 1024);
+    assert!(loaded_exec.stdout.iter().all(|b| *b == b'a'));
+    assert!(loaded_exec.stdout_truncated);
+    assert_eq!(loaded_exec.stderr.as_ref(), b"bbbbbbbbbb");
+    assert!(!loaded_exec.stderr_truncated);
+}
+
+/// Persisted exchanges retain hook executions across DB round-trip.
+#[rstest]
+fn test_exchange_round_trip_includes_hooks(collection_file: CollectionFile) {
+    use crate::{
+        collection::Hook,
+        http::{HookExecution, HookPhase, HookRuns, HookStatus},
+    };
+    use bytes::Bytes;
+
+    let database = Database::factory(());
+    let collection = database.into_collection(&collection_file).unwrap();
+
+    let mut exchange = Exchange::factory(RecipeId::from("recipe1"));
+    let hook = Hook {
+        command: vec!["sh".into(), "-c".into(), "echo hi".into()],
+        continue_on_error: false,
+    };
+    let mut exec = HookExecution::running(HookPhase::BeforeSend, &hook);
+    exec.status = HookStatus::Success;
+    exec.end_time = Some(exec.start_time);
+    exec.stdout = Bytes::from_static(b"hi");
+    exchange.hooks = HookRuns {
+        executions: vec![exec],
+    };
+
+    collection.insert_exchange(&exchange).unwrap();
+    let loaded = collection.get_exchange(exchange.id).unwrap().unwrap();
+
+    assert_eq!(loaded.hooks, exchange.hooks);
+}

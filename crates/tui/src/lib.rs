@@ -40,7 +40,7 @@ use slumber_core::{
     },
     render::{Prompter, TemplateContext},
 };
-use slumber_util::yaml::SourceLocation;
+use slumber_util::{ResultTraced, yaml::SourceLocation};
 use std::{
     io::{self, Stdout},
     ops::Deref,
@@ -657,11 +657,22 @@ where
                  collection_root: std::path::PathBuf,
                  request: Arc<slumber_core::http::RequestRecord>,
                  messages_tx: MessageSender,
-                 cancel: CancellationToken| async move {
+                 cancel: CancellationToken,
+                 persist_to: Option<CollectionDatabase>| async move {
+                    let request_id = request.id;
                     if hooks.after_complete.is_empty() {
+                        if let Some(db) = persist_to
+                            && !hook_runs.is_empty()
+                        {
+                            let _ = db
+                                .insert_hook_executions(
+                                    request_id,
+                                    &hook_runs,
+                                )
+                                .traced();
+                        }
                         return hook_runs;
                     }
-                    let request_id = request.id;
                     messages_tx.send(HttpMessage::AfterCompleteRunning {
                         request_id,
                         hooks: hook_runs.clone(),
@@ -692,6 +703,11 @@ where
                         request_id,
                         hooks: final_hooks.clone(),
                     });
+                    if let Some(db) = persist_to {
+                        let _ = db
+                            .insert_hook_executions(request_id, &final_hooks)
+                            .traced();
+                    }
                     final_hooks
                 };
 
@@ -728,6 +744,7 @@ where
                             Arc::clone(&request),
                             messages_tx.clone(),
                             task_cancel.clone(),
+                            persist_to.clone(),
                         )
                         .await;
                     }
@@ -751,6 +768,7 @@ where
                             request,
                             messages_tx,
                             task_cancel,
+                            persist_to.clone(),
                         )
                         .await;
                     }
@@ -763,7 +781,7 @@ where
             let send_result = tokio::select! {
                 biased;
                 () = task_cancel.cancelled() => None,
-                result = ticket.send(persist_to) => Some(result.map_err(Arc::new)),
+                result = ticket.send(persist_to.clone()) => Some(result.map_err(Arc::new)),
             };
 
             let Some(result) = send_result else {
@@ -776,6 +794,7 @@ where
                         request,
                         messages_tx.clone(),
                         task_cancel,
+                        persist_to.clone(),
                     )
                     .await;
                 }
@@ -798,6 +817,7 @@ where
                                 request,
                                 messages_tx,
                                 task_cancel,
+                                persist_to.clone(),
                             )
                             .await;
                         }
@@ -847,6 +867,7 @@ where
                                 request,
                                 messages_tx,
                                 task_cancel,
+                                persist_to.clone(),
                             )
                             .await;
                         } else if let Some(error) = hook_result.abort_error {
@@ -867,6 +888,7 @@ where
                                 request,
                                 messages_tx,
                                 task_cancel,
+                                persist_to.clone(),
                             )
                             .await;
                         } else {
@@ -886,6 +908,7 @@ where
                                 request,
                                 messages_tx,
                                 task_cancel,
+                                persist_to.clone(),
                             )
                             .await;
                         }
@@ -905,6 +928,7 @@ where
                             request,
                             messages_tx,
                             task_cancel,
+                            persist_to.clone(),
                         )
                         .await;
                     }

@@ -1229,8 +1229,8 @@ impl RequestState {
     /// Create a request state from a completed response
     fn new_response(exchange: Exchange) -> Self {
         Self::Response {
+            hooks: exchange.hooks.clone(),
             exchange,
-            hooks: HookRuns::default(),
         }
     }
 }

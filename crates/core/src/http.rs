@@ -512,6 +512,7 @@ impl RequestTicket {
                     response: response.into(),
                     start_time,
                     end_time,
+                    hooks: HookRuns::default(),
                 };
 
                 // If a DB was provided, save the exchange to it

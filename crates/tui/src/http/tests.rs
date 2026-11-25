@@ -815,3 +815,48 @@ async fn test_request_error_has_no_after_response(mut store: RequestStore) {
     assert!(matches!(state, RequestState::RequestError { .. }));
     assert!(state.response_metadata().is_none());
 }
+
+/// Loading a historical exchange from DB restores hook executions.
+#[rstest]
+fn test_load_historical_exchange_restores_hooks(store: RequestStore) {
+    use slumber_core::{
+        collection::Hook,
+        http::{HookExecution, HookPhase, HookRuns, HookStatus},
+    };
+
+    let mut exchange = create_exchange(&store, None, None);
+    let hook = Hook {
+        command: vec!["echo".into(), "ok".into()],
+        continue_on_error: false,
+    };
+    let mut exec = HookExecution::running(HookPhase::AfterComplete, &hook);
+    exec.status = HookStatus::Success;
+    exec.end_time = Some(exec.start_time);
+    exec.stdout = b"ok
+"
+    .to_vec()
+    .into();
+    exchange.hooks = HookRuns {
+        executions: vec![exec.clone()],
+    };
+
+    // Persist hooks for the already-stored exchange
+    store
+        .database
+        .insert_hook_executions(exchange.id, &exchange.hooks)
+        .unwrap();
+
+    // Fresh store simulates app restart/history reload
+    let mut reloaded_store = RequestStore::new(store.database.clone());
+    let loaded = reloaded_store.load(exchange.id).unwrap().unwrap();
+
+    match loaded {
+        RequestState::Response { hooks, .. } => {
+            assert_eq!(hooks.executions.len(), 1);
+            assert_eq!(hooks.executions[0].phase, HookPhase::AfterComplete);
+            assert_eq!(hooks.executions[0].status, HookStatus::Success);
+            assert_eq!(hooks.executions[0].stdout.as_ref(), b"ok\n");
+        }
+        other => panic!("unexpected state: {other:?}"),
+    }
+}

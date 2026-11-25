@@ -577,10 +577,10 @@ async fn run_single_hook(
         // Write payload; ignore broken pipe if hook doesn't read stdin.
         let write_result = stdin.write_all(payload).await;
         let _ = stdin.shutdown().await;
-        if let Err(err) = write_result {
-            if err.kind() != io::ErrorKind::BrokenPipe {
-                warn!(error = %err, "Failed writing hook stdin");
-            }
+        if let Err(err) = write_result
+            && err.kind() != io::ErrorKind::BrokenPipe
+        {
+            warn!(error = %err, "Failed writing hook stdin");
         }
     }
 

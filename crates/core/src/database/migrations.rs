@@ -124,6 +124,27 @@ pub fn migrations() -> Migrations<'static> {
             UPDATE requests_v2 SET request_body_kind = request_body IS NOT NULL",
         )
         .down("ALTER TABLE requests_v2 DROP COLUMN request_body_kind"),
+        M::up(
+            "CREATE TABLE hook_executions (
+                request_id          UUID NOT NULL,
+                sort_index          INTEGER NOT NULL,
+                phase               TEXT NOT NULL,
+                command_json        TEXT NOT NULL,
+                continue_on_error   INTEGER NOT NULL,
+                cwd                 TEXT,
+                status              TEXT NOT NULL,
+                exit_code           INTEGER,
+                error               TEXT,
+                start_time          TEXT NOT NULL,
+                end_time            TEXT,
+                stdout              BLOB NOT NULL,
+                stderr              BLOB NOT NULL,
+                stdout_truncated    INTEGER NOT NULL,
+                stderr_truncated    INTEGER NOT NULL,
+                PRIMARY KEY (request_id, sort_index)
+            )",
+        )
+        .down("DROP TABLE IF EXISTS hook_executions"),
     ])
 }
 

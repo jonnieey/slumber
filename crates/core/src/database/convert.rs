@@ -6,8 +6,8 @@ use crate::{
         CollectionId, CollectionMetadata, DatabaseError, ProfileFilter,
     },
     http::{
-        Exchange, ExchangeSummary, HttpMethod, HttpVersion, RequestBody,
-        RequestBodyKind, RequestId, RequestRecord, ResponseRecord,
+        Exchange, ExchangeSummary, HookRuns, HttpMethod, HttpVersion,
+        RequestBody, RequestBodyKind, RequestId, RequestRecord, ResponseRecord,
     },
 };
 use bytes::Bytes;
@@ -312,6 +312,7 @@ impl<'a, 'b> TryFrom<&'a Row<'b>> for Exchange {
                     .0,
                 body: row.get::<_, SqlWrap<Bytes>>("response_body")?.0.into(),
             }),
+            hooks: HookRuns::default(),
         })
     }
 }

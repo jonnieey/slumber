@@ -4,7 +4,10 @@
 use crate::{
     collection::{Profile, Recipe, ValueTemplate},
     database::CollectionDatabase,
-    http::{Exchange, HttpEngine, RequestId, RequestRecord, ResponseRecord},
+    http::{
+        Exchange, HookRuns, HttpEngine, RequestId, RequestRecord,
+        ResponseRecord,
+    },
     render::TemplateContext,
     test_util::{
         TestHttpProvider, TestPrompter, TestSelectPrompter, by_id, header_map,
@@ -858,6 +861,7 @@ async fn test_response(
             // Set the timestamps so we can test the expire trigger
             start_time: history_time,
             end_time: history_time,
+            hooks: HookRuns::default(),
         };
         database.insert_exchange(&exchange).unwrap();
     }

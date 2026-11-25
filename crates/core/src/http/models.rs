@@ -414,6 +414,8 @@ pub struct Exchange {
     pub start_time: DateTime<Utc>,
     /// When did we finish receiving the *entire* response?
     pub end_time: DateTime<Utc>,
+    /// Hook executions associated with this request lifecycle
+    pub hooks: crate::http::HookRuns,
 }
 
 impl Exchange {
@@ -507,6 +509,7 @@ impl slumber_util::Factory<(RequestRecord, ResponseRecord)> for Exchange {
             response: response.into(),
             start_time: Utc::now(),
             end_time: Utc::now(),
+            hooks: crate::http::HookRuns::default(),
         }
     }
 }

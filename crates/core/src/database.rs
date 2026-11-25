@@ -9,8 +9,12 @@ mod tests;
 use crate::{
     collection::{Collection, CollectionFile, ProfileId, RecipeId},
     database::convert::{CollectionPath, SqlWrap},
-    http::{Exchange, ExchangeSummary, HttpMethod, RequestId},
+    http::{
+        Exchange, ExchangeSummary, HookExecution, HookPhase, HookRuns,
+        HookStatus, HttpMethod, RequestId,
+    },
 };
+use bytes::Bytes;
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, named_params};
 use slumber_util::{ResultTraced, paths};
@@ -192,6 +196,8 @@ impl Database {
         // just to make this automatic
 
         let statements = [
+            "DELETE FROM hook_executions WHERE request_id IN \
+                (SELECT id FROM requests_v2 WHERE collection_id = :id)",
             "DELETE FROM requests_v2 WHERE collection_id = :id",
             "DELETE FROM ui_state_v2 WHERE collection_id = :id",
             "DELETE FROM commands WHERE collection_id = :id",
@@ -398,7 +404,8 @@ impl CollectionDatabase {
         &self,
         request_id: RequestId,
     ) -> Result<Option<Exchange>, DatabaseError> {
-        self.database
+        let mut exchange: Option<Exchange> = self
+            .database
             .connection()
             .query_row(
                 "SELECT * FROM requests_v2
@@ -416,7 +423,12 @@ impl CollectionDatabase {
             .map_err(DatabaseError::add_context(format!(
                 "Querying request {request_id} from database"
             )))
-            .traced()
+            .traced()?;
+
+        if let Some(exchange) = &mut exchange {
+            exchange.hooks = self.get_hook_executions(request_id)?;
+        }
+        Ok(exchange)
     }
 
     /// Get the most recent request+response (by start time) for a profile +
@@ -427,7 +439,8 @@ impl CollectionDatabase {
         profile_id: ProfileFilter,
         recipe_id: &RecipeId,
     ) -> Result<Option<Exchange>, DatabaseError> {
-        self.database
+        let mut exchange: Option<Exchange> = self
+            .database
             .connection()
             .query_row(
                 // `IS` needed for profile_id so `None` will match `NULL`.
@@ -453,7 +466,12 @@ impl CollectionDatabase {
                 "Querying request [profile={profile_id:?}; \
                     recipe={recipe_id}] from database"
             )))
-            .traced()
+            .traced()?;
+
+        if let Some(exchange) = &mut exchange {
+            exchange.hooks = self.get_hook_executions(exchange.id)?;
+        }
+        Ok(exchange)
     }
 
     /// Get a list of all exchanges for a profile+recipe combo
@@ -629,7 +647,131 @@ impl CollectionDatabase {
                 ))
             })
             .traced()?;
+
+        if !exchange.hooks.is_empty() {
+            self.insert_hook_executions(exchange.id, &exchange.hooks)?;
+        }
         Ok(())
+    }
+
+    /// Insert hook executions for a request. Replaces any existing hook
+    /// executions for the same request ID.
+    pub fn insert_hook_executions(
+        &self,
+        request_id: RequestId,
+        hooks: &HookRuns,
+    ) -> Result<(), DatabaseError> {
+        let mut conn = self.database.connection();
+        conn.transaction()
+            .and_then(|tx| {
+                tx.execute(
+                    "DELETE FROM hook_executions WHERE request_id = :request_id",
+                    named_params! {":request_id": request_id},
+                )?;
+
+                let mut stmt = tx.prepare(
+                    "INSERT INTO hook_executions (
+                        request_id,
+                        sort_index,
+                        phase,
+                        command_json,
+                        continue_on_error,
+                        cwd,
+                        status,
+                        exit_code,
+                        error,
+                        start_time,
+                        end_time,
+                        stdout,
+                        stderr,
+                        stdout_truncated,
+                        stderr_truncated
+                    ) VALUES (
+                        :request_id,
+                        :sort_index,
+                        :phase,
+                        :command_json,
+                        :continue_on_error,
+                        :cwd,
+                        :status,
+                        :exit_code,
+                        :error,
+                        :start_time,
+                        :end_time,
+                        :stdout,
+                        :stderr,
+                        :stdout_truncated,
+                        :stderr_truncated
+                    )",
+                )?;
+
+                for (sort_index, exec) in hooks.executions.iter().enumerate() {
+                    let (status, exit_code, error) = hook_status_to_db(&exec.status);
+                    let command_json =
+                        serde_json::to_string(&exec.command).unwrap_or_default();
+                    let (stdout, stdout_truncated) =
+                        cap_output(&exec.stdout, exec.stdout_truncated);
+                    let (stderr, stderr_truncated) =
+                        cap_output(&exec.stderr, exec.stderr_truncated);
+
+                    stmt.execute(named_params! {
+                        ":request_id": request_id,
+                        ":sort_index": sort_index as i64,
+                        ":phase": hook_phase_to_db(exec.phase),
+                        ":command_json": command_json,
+                        ":continue_on_error": exec.continue_on_error,
+                        ":cwd": Option::<String>::None,
+                        ":status": status,
+                        ":exit_code": exit_code,
+                        ":error": error,
+                        ":start_time": &exec.start_time,
+                        ":end_time": &exec.end_time,
+                        ":stdout": stdout.as_ref(),
+                        ":stderr": stderr.as_ref(),
+                        ":stdout_truncated": stdout_truncated,
+                        ":stderr_truncated": stderr_truncated,
+                    })?;
+                }
+
+                drop(stmt);
+                tx.commit()
+            })
+            .map_err(DatabaseError::add_context(format!(
+                "Inserting hook executions for request `{request_id}`"
+            )))
+            .traced()?;
+        Ok(())
+    }
+
+    /// Load hook executions for a request.
+    pub fn get_hook_executions(
+        &self,
+        request_id: RequestId,
+    ) -> Result<HookRuns, DatabaseError> {
+        let executions = self
+            .database
+            .connection()
+            .prepare(
+                "SELECT phase, command_json, continue_on_error, status, \
+                        exit_code, error, start_time, end_time, stdout, stderr, \
+                        stdout_truncated, stderr_truncated
+                 FROM hook_executions
+                 WHERE request_id = :request_id
+                 ORDER BY sort_index ASC",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map(
+                    named_params! {":request_id": request_id},
+                    row_to_hook_execution,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(DatabaseError::add_context(format!(
+                "Querying hook executions for request `{request_id}`"
+            )))
+            .traced()?;
+
+        Ok(HookRuns { executions })
     }
 
     /// Delete all requests for a recipe+profile combo. Return the IDs of the
@@ -645,31 +787,44 @@ impl CollectionDatabase {
             ?profile_id,
             "Deleting all requests for recipe+profile",
         );
-        self.database
-            .connection()
-            .prepare(
-                "DELETE FROM requests_v2 WHERE collection_id = :collection_id
-                    AND (:ignore_profile_id OR profile_id IS :profile_id)
-                    AND recipe_id = :recipe_id
-                RETURNING id",
-            )
-            .and_then(|mut stmt| {
-                stmt.query_map(
+        let mut conn = self.database.connection();
+        conn.transaction()
+            .and_then(|tx| {
+                tx.execute(
+                    "DELETE FROM hook_executions WHERE request_id IN (
+                        SELECT id FROM requests_v2
+                        WHERE collection_id = :collection_id
+                            AND (:ignore_profile_id OR profile_id IS :profile_id)
+                            AND recipe_id = :recipe_id
+                    )",
                     named_params! {
                         ":collection_id": self.collection_id,
-                        // `IS` needed for profile_id so `None` will match
-                        // `NULL`. We want to dynamically ignore the profile
-                        // filter if the user is asking for all profiles.
-                        // Dynamically modifying the query is really ugly so the
-                        // easiest thing is to use an additional parameter to
-                        // bypass the filter
                         ":ignore_profile_id": profile_id == ProfileFilter::All,
                         ":profile_id": profile_id,
                         ":recipe_id": recipe_id,
                     },
-                    |row| row.get::<_, RequestId>("id"),
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()
+                )?;
+
+                let mut stmt = tx.prepare(
+                    "DELETE FROM requests_v2 WHERE collection_id = :collection_id
+                        AND (:ignore_profile_id OR profile_id IS :profile_id)
+                        AND recipe_id = :recipe_id
+                    RETURNING id",
+                )?;
+                let ids = stmt
+                    .query_map(
+                        named_params! {
+                            ":collection_id": self.collection_id,
+                            ":ignore_profile_id": profile_id == ProfileFilter::All,
+                            ":profile_id": profile_id,
+                            ":recipe_id": recipe_id,
+                        },
+                        |row| row.get::<_, RequestId>("id"),
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(stmt);
+                tx.commit()?;
+                Ok(ids)
             })
             .map_err({
                 DatabaseError::add_context(format!(
@@ -689,12 +844,19 @@ impl CollectionDatabase {
             %request_id,
             "Deleting request"
         );
-        self.database
-            .connection()
-            .execute(
-                "DELETE FROM requests_v2 WHERE id = :request_id",
-                named_params! {":request_id": request_id},
-            )
+        let mut conn = self.database.connection();
+        conn.transaction()
+            .and_then(|tx| {
+                tx.execute(
+                    "DELETE FROM hook_executions WHERE request_id = :request_id",
+                    named_params! {":request_id": request_id},
+                )?;
+                tx.execute(
+                    "DELETE FROM requests_v2 WHERE id = :request_id",
+                    named_params! {":request_id": request_id},
+                )?;
+                tx.commit()
+            })
             .map_err({
                 DatabaseError::add_context(format!(
                     "Deleting request `{request_id}`"
@@ -1096,4 +1258,106 @@ impl DatabaseError {
             error: Box::new(error.into()),
         }
     }
+}
+
+const MAX_HOOK_OUTPUT_BYTES: usize = 64 * 1024;
+
+fn cap_output(bytes: &Bytes, truncated: bool) -> (Bytes, bool) {
+    if bytes.len() <= MAX_HOOK_OUTPUT_BYTES {
+        (bytes.clone(), truncated)
+    } else {
+        (bytes.slice(..MAX_HOOK_OUTPUT_BYTES), true)
+    }
+}
+
+fn hook_phase_to_db(phase: HookPhase) -> &'static str {
+    match phase {
+        HookPhase::BeforeSend => "before_send",
+        HookPhase::AfterResponse => "after_response",
+        HookPhase::AfterComplete => "after_complete",
+    }
+}
+
+fn db_to_hook_phase(value: &str) -> Result<HookPhase, rusqlite::Error> {
+    match value {
+        "before_send" => Ok(HookPhase::BeforeSend),
+        "after_response" => Ok(HookPhase::AfterResponse),
+        "after_complete" => Ok(HookPhase::AfterComplete),
+        _ => Err(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            format!("Unknown hook phase `{value}`").into(),
+        )),
+    }
+}
+
+fn hook_status_to_db(
+    status: &HookStatus,
+) -> (&'static str, Option<i32>, Option<String>) {
+    match status {
+        HookStatus::Running => ("running", None, None),
+        HookStatus::Success => ("success", None, None),
+        HookStatus::Failed { exit_code, error } => {
+            ("failed", *exit_code, error.clone())
+        }
+        HookStatus::Cancelled => ("cancelled", None, None),
+    }
+}
+
+fn db_to_hook_status(
+    status: &str,
+    exit_code: Option<i32>,
+    error: Option<String>,
+) -> Result<HookStatus, rusqlite::Error> {
+    match status {
+        "running" => Ok(HookStatus::Running),
+        "success" => Ok(HookStatus::Success),
+        "failed" => Ok(HookStatus::Failed { exit_code, error }),
+        "cancelled" => Ok(HookStatus::Cancelled),
+        _ => Err(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            format!("Unknown hook status `{status}`").into(),
+        )),
+    }
+}
+
+fn row_to_hook_execution(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<HookExecution> {
+    let phase_str: String = row.get("phase")?;
+    let phase = db_to_hook_phase(&phase_str)?;
+    let command_json: String = row.get("command_json")?;
+    let command: Vec<String> =
+        serde_json::from_str(&command_json).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                err.into(),
+            )
+        })?;
+    let continue_on_error: bool = row.get("continue_on_error")?;
+    let status_str: String = row.get("status")?;
+    let exit_code: Option<i32> = row.get("exit_code")?;
+    let error: Option<String> = row.get("error")?;
+    let status = db_to_hook_status(&status_str, exit_code, error)?;
+    let start_time = row.get("start_time")?;
+    let end_time = row.get("end_time")?;
+    let stdout = row.get::<_, SqlWrap<Bytes>>("stdout")?.0;
+    let stderr = row.get::<_, SqlWrap<Bytes>>("stderr")?.0;
+    let stdout_truncated: bool = row.get("stdout_truncated")?;
+    let stderr_truncated: bool = row.get("stderr_truncated")?;
+
+    Ok(HookExecution {
+        phase,
+        command,
+        continue_on_error,
+        status,
+        start_time,
+        end_time,
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+    })
 }

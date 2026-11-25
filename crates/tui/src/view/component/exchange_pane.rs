@@ -1076,6 +1076,7 @@ mod tests {
             response,
             start_time: chrono::Utc::now(),
             end_time: chrono::Utc::now(),
+            hooks: HookRuns::default(),
         };
         let hook = slumber_core::collection::Hook {
             command: vec!["echo".into(), "hold".into()],
@@ -1127,6 +1128,7 @@ mod tests {
             response,
             start_time: chrono::Utc::now(),
             end_time: chrono::Utc::now(),
+            hooks: HookRuns::default(),
         };
         let hook = slumber_core::collection::Hook {
             command: vec!["sh".into(), "-c".into(), "exit 1".into()],
