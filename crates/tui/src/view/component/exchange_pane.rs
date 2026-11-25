@@ -260,29 +260,9 @@ struct ExchangePaneContent {
     _tick_loop: Option<TickLoop>,
 }
 
-fn maybe_hooks_view(hooks: &slumber_core::http::HookRuns) -> Option<HooksView> {
-    if hooks.is_empty() {
-        None
-    } else {
-        Some(HooksView::new(hooks))
-    }
-}
-
-fn draw_hooks_or_message(
-    canvas: &mut Canvas,
-    hooks: Option<&HooksView>,
-    area: ratatui::layout::Rect,
-) {
-    if let Some(hooks) = hooks {
-        canvas.draw(hooks, (), area, true);
-    } else {
-        canvas.render_widget("No hooks executed", area);
-    }
-}
-
 impl ExchangePaneContent {
-    fn new(request_state: &RequestState) -> Self {
-        let state = match request_state {
+    fn content_state(request_state: &RequestState) -> ExchangePaneContentState {
+        match request_state {
             RequestState::Building { .. } => ExchangePaneContentState::Building,
             RequestState::BuildCancelled { .. } => {
                 ExchangePaneContentState::BuildCancelled
@@ -314,6 +294,11 @@ impl ExchangePaneContent {
                 hooks: HooksView::new(hooks),
                 error: Text::from(error.clone()),
             },
+            RequestState::AfterCompleteRunning { hooks, outcome, .. } => {
+                let mut content = Self::content_state(outcome);
+                content.set_hooks(maybe_hooks_view(hooks));
+                content
+            }
             RequestState::Loading { request, hooks, .. } => {
                 ExchangePaneContentState::Loading {
                     request: RequestView::new(Arc::clone(request)),
@@ -346,14 +331,36 @@ impl ExchangePaneContent {
                     hooks: maybe_hooks_view(hooks),
                 }
             }
-        };
+        }
+    }
+}
 
-        let tick_loop = if matches!(
-            state,
-            ExchangePaneContentState::Building
-                | ExchangePaneContentState::HookRunning { .. }
-                | ExchangePaneContentState::Loading { .. }
-        ) {
+fn maybe_hooks_view(hooks: &slumber_core::http::HookRuns) -> Option<HooksView> {
+    if hooks.is_empty() {
+        None
+    } else {
+        Some(HooksView::new(hooks))
+    }
+}
+
+fn draw_hooks_or_message(
+    canvas: &mut Canvas,
+    hooks: Option<&HooksView>,
+    area: ratatui::layout::Rect,
+) {
+    if let Some(hooks) = hooks {
+        canvas.draw(hooks, (), area, true);
+    } else {
+        canvas.render_widget("No hooks executed", area);
+    }
+}
+
+impl ExchangePaneContent {
+    fn new(request_state: &RequestState) -> Self {
+        let is_running = request_state.request_metadata().end_time.is_none();
+        let state = Self::content_state(request_state);
+
+        let tick_loop = if is_running {
             Some(TickLoop::new(&ViewContext::messages_tx()))
         } else {
             None
@@ -733,6 +740,23 @@ enum ExchangePaneContentState {
 }
 
 impl ExchangePaneContentState {
+    fn set_hooks(&mut self, new_hooks: Option<HooksView>) {
+        match self {
+            Self::HookRunning { hooks, .. }
+            | Self::HookCancelled { hooks, .. }
+            | Self::HookFailed { hooks, .. } => {
+                if let Some(hooks_view) = new_hooks {
+                    *hooks = hooks_view;
+                }
+            }
+            Self::Loading { hooks, .. }
+            | Self::LoadingCancelled { hooks, .. }
+            | Self::Response { hooks, .. }
+            | Self::RequestError { hooks, .. } => *hooks = new_hooks,
+            Self::Building | Self::BuildCancelled | Self::BuildError { .. } => {}
+        }
+    }
+
     fn request(&self) -> Option<&RequestView> {
         match self {
             Self::Building | Self::BuildCancelled | Self::BuildError { .. } => {
@@ -829,6 +853,94 @@ mod tests {
         );
 
         // Navigate to Hooks tab (Request, Body, Headers, Hooks)
+        let _ = component.int(&mut harness).send_keys([
+            KeyCode::Right,
+            KeyCode::Right,
+            KeyCode::Right,
+        ]);
+    }
+
+    /// Hook-failed state should render hooks tab with failure details
+    #[rstest]
+    #[tokio::test]
+    async fn test_hook_failed_tab_renders(mut harness: TestHarness) {
+        let request = Arc::new(RequestRecord::factory((
+            Some("profile1".into()),
+            "recipe1".into(),
+        )));
+        let hook = slumber_core::collection::Hook {
+            command: vec!["sh".into(), "-c".into(), "exit 1".into()],
+            continue_on_error: false,
+        };
+        let mut exec = HookExecution::running(HookPhase::BeforeSend, &hook);
+        exec.status = HookStatus::Failed {
+            exit_code: Some(1),
+            error: None,
+        };
+        exec.end_time = Some(exec.start_time);
+
+        let state = RequestState::HookFailed {
+            request,
+            start_time: chrono::Utc::now(),
+            end_time: chrono::Utc::now(),
+            hooks: HookRuns {
+                executions: vec![exec],
+            },
+            error: "Blocked before send: Hook failed (sh -c exit 1) with exit code 1"
+                .to_owned(),
+        };
+
+        let mut component = TestComponent::new(
+            &mut harness,
+            ExchangePane::new(Some(&state), Some(RecipeNodeType::Recipe)),
+        );
+
+        // Navigate to Hooks tab
+        let _ = component.int(&mut harness).send_keys([
+            KeyCode::Right,
+            KeyCode::Right,
+            KeyCode::Right,
+        ]);
+    }
+
+    /// After-complete running should preserve the underlying terminal view
+    /// while keeping hooks visible.
+    #[rstest]
+    #[tokio::test]
+    async fn test_after_complete_running_shows_hooks(mut harness: TestHarness) {
+        let request = Arc::new(RequestRecord::factory((
+            Some("profile1".into()),
+            "recipe1".into(),
+        )));
+        let hook = slumber_core::collection::Hook {
+            command: vec!["echo".into(), "cleanup".into()],
+            continue_on_error: false,
+        };
+        let mut exec = HookExecution::running(HookPhase::AfterComplete, &hook);
+        exec.status = HookStatus::Running;
+
+        let outcome = RequestState::HookFailed {
+            request: Arc::clone(&request),
+            start_time: chrono::Utc::now(),
+            end_time: chrono::Utc::now(),
+            hooks: HookRuns::default(),
+            error: "Blocked before send: Hook failed".to_owned(),
+        };
+        let state = RequestState::AfterCompleteRunning {
+            request,
+            start_time: chrono::Utc::now(),
+            hooks: HookRuns {
+                executions: vec![exec],
+            },
+            outcome: Box::new(outcome),
+            cancel_token: None,
+        };
+
+        let mut component = TestComponent::new(
+            &mut harness,
+            ExchangePane::new(Some(&state), Some(RecipeNodeType::Recipe)),
+        );
+
         component.int(&mut harness).send_keys([
             KeyCode::Right,
             KeyCode::Right,

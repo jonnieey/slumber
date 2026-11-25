@@ -194,6 +194,17 @@ pub enum HttpMessage {
         hooks: HookRuns,
         error: String,
     },
+    /// After-complete hooks are running; preserves the original terminal outcome
+    AfterCompleteRunning {
+        request_id: RequestId,
+        hooks: HookRuns,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+    },
+    /// After-complete hooks finished; update hooks on the terminal state
+    AfterCompleteFinished {
+        request_id: RequestId,
+        hooks: HookRuns,
+    },
     /// Request was sent and we're now waiting on a response
     Loading(Arc<RequestRecord>),
     /// The HTTP request either succeeded or failed. We don't need to store the

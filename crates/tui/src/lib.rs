@@ -35,7 +35,7 @@ use slumber_core::{
     database::{CollectionDatabase, Database},
     http::{
         HookRunContext, HttpEngine, RequestId, RequestSeed, RequestTicket,
-        run_before_send_hooks,
+        run_after_complete_hooks, run_before_send_hooks, HookOutcome,
     },
     render::{Prompter, TemplateContext},
 };
@@ -454,6 +454,26 @@ where
                     .id();
                 RequestDisposition::Change(id)
             }
+            HttpMessage::AfterCompleteRunning {
+                request_id,
+                hooks,
+                cancel_token,
+            } => {
+                let id = self
+                    .state
+                    .request_store
+                    .start_after_complete(request_id, hooks, cancel_token)
+                    .id();
+                RequestDisposition::Change(id)
+            }
+            HttpMessage::AfterCompleteFinished { request_id, hooks } => {
+                let id = self
+                    .state
+                    .request_store
+                    .finish_after_complete(request_id, hooks)
+                    .id();
+                RequestDisposition::Change(id)
+            }
             HttpMessage::Loading(request) => {
                 let id = self.state.request_store.loading(request).id();
                 RequestDisposition::Change(id)
@@ -574,8 +594,8 @@ where
             .unwrap_or_default();
         let collection_root = self.state.collection_file.parent().to_path_buf();
 
-        // Don't use spawn_result here, because errors are handled specially for
-        // requests
+        // Run request lifecycle in a task. Cancellation is handled internally
+        // so after_complete hooks can run as finally hooks.
         let cancel_token = CancellationToken::new();
         let task_cancel = cancel_token.clone();
         let future = async move {
@@ -589,20 +609,38 @@ where
                 }
             };
 
-            if !hooks.before_send.is_empty() {
-                messages_tx.send(HttpMessage::HookRunning(Arc::clone(
-                    ticket.record(),
-                )));
-                let hook_result = run_before_send_hooks(
+            let request = Arc::clone(ticket.record());
+            let request_id = request.id;
+            let hook_lifecycle_started =
+                !hooks.before_send.is_empty() || !hooks.after_complete.is_empty();
+            let mut hook_runs = slumber_core::http::HookRuns::default();
+
+            let run_after_complete = |hook_runs: slumber_core::http::HookRuns,
+                                      outcome: HookOutcome,
+                                      hooks: slumber_core::collection::RecipeHooks,
+                                      collection_root: std::path::PathBuf,
+                                      request: Arc<slumber_core::http::RequestRecord>,
+                                      messages_tx: MessageSender,
+                                      cancel: CancellationToken| async move {
+                if hooks.after_complete.is_empty() {
+                    return hook_runs;
+                }
+                let request_id = request.id;
+                messages_tx.send(HttpMessage::AfterCompleteRunning {
+                    request_id,
+                    hooks: hook_runs.clone(),
+                    cancel_token: Some(cancel.clone()),
+                });
+                let result = run_after_complete_hooks(
                     &hooks,
-                    HookRunContext {
+                    slumber_core::http::HookRunContext {
                         collection_root: &collection_root,
-                        request: ticket.record(),
+                        request: &request,
                     },
-                    &task_cancel,
+                    &outcome,
+                    &cancel,
                     {
                         let messages_tx = messages_tx.clone();
-                        let request_id = ticket.record().id;
                         move |execution| {
                             messages_tx.send(HttpMessage::HookUpdate {
                                 request_id,
@@ -612,27 +650,140 @@ where
                     },
                 )
                 .await;
+                let mut final_hooks = hook_runs;
+                final_hooks.executions.extend(result.executions);
+                messages_tx.send(HttpMessage::AfterCompleteFinished {
+                    request_id,
+                    hooks: final_hooks.clone(),
+                });
+                final_hooks
+            };
+
+            if !hooks.before_send.is_empty() {
+                messages_tx.send(HttpMessage::HookRunning(Arc::clone(&request)));
+                let hook_result = run_before_send_hooks(
+                    &hooks,
+                    HookRunContext {
+                        collection_root: &collection_root,
+                        request: &request,
+                    },
+                    &task_cancel,
+                    {
+                        let messages_tx = messages_tx.clone();
+                        move |execution| {
+                            messages_tx.send(HttpMessage::HookUpdate {
+                                request_id,
+                                execution,
+                            });
+                        }
+                    },
+                )
+                .await;
+                hook_runs.executions.extend(hook_result.executions);
 
                 if hook_result.cancelled {
-                    // Cancellation is handled by the cancel message path;
-                    // avoid double-reporting.
+                    if hook_lifecycle_started {
+                        let _ = run_after_complete(
+                            hook_runs.clone(),
+                            HookOutcome::Cancelled,
+                            hooks.clone(),
+                            collection_root.clone(),
+                            Arc::clone(&request),
+                            messages_tx.clone(),
+                            task_cancel.clone(),
+                        )
+                        .await;
+                    }
                     return;
                 }
                 if let Some(error) = hook_result.abort_error {
+                    let blocked_error =
+                        format!("Blocked before send: {error}");
                     messages_tx.send(HttpMessage::HookFailed {
-                        request_id: ticket.record().id,
-                        hooks: slumber_core::http::HookRuns {
-                            executions: hook_result.executions,
-                        },
-                        error,
+                        request_id,
+                        hooks: hook_runs.clone(),
+                        error: blocked_error.clone(),
                     });
+                    if hook_lifecycle_started {
+                        let _ = run_after_complete(
+                            hook_runs,
+                            HookOutcome::BeforeSendFailed {
+                                error: blocked_error,
+                            },
+                            hooks,
+                            collection_root,
+                            request,
+                            messages_tx,
+                            task_cancel,
+                        )
+                        .await;
+                    }
                     return;
                 }
             }
 
-            Self::send_request_inner(ticket, persist_to, messages_tx).await;
+            // Send request
+            messages_tx.send(HttpMessage::Loading(Arc::clone(&request)));
+            let send_result = tokio::select! {
+                biased;
+                () = task_cancel.cancelled() => None,
+                result = ticket.send(persist_to) => Some(result.map_err(Arc::new)),
+            };
+
+            let Some(result) = send_result else {
+                if hook_lifecycle_started {
+                    let _ = run_after_complete(
+                        hook_runs,
+                        HookOutcome::Cancelled,
+                        hooks,
+                        collection_root,
+                        request,
+                        messages_tx.clone(),
+                        task_cancel,
+                    )
+                    .await;
+                }
+                return;
+            };
+
+            match &result {
+                Ok(exchange) => {
+                    messages_tx.send(HttpMessage::Complete(Ok(exchange.clone())));
+                    if hook_lifecycle_started {
+                        let _ = run_after_complete(
+                            hook_runs,
+                            HookOutcome::Success {
+                                status: exchange.response.status.as_u16(),
+                            },
+                            hooks,
+                            collection_root,
+                            request,
+                            messages_tx,
+                            task_cancel,
+                        )
+                        .await;
+                    }
+                }
+                Err(error) => {
+                    messages_tx.send(HttpMessage::Complete(Err(Arc::clone(error))));
+                    if hook_lifecycle_started {
+                        let _ = run_after_complete(
+                            hook_runs,
+                            HookOutcome::RequestError {
+                                error: error.to_string(),
+                            },
+                            hooks,
+                            collection_root,
+                            request,
+                            messages_tx,
+                            task_cancel,
+                        )
+                        .await;
+                    }
+                }
+            }
         };
-        self.spawn(util::cancellable(&cancel_token, future));
+        self.spawn(future);
 
         // Add the new request to the store. This has to go after spawning the
         // task so we can include the cancel token

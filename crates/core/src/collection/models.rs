@@ -279,12 +279,17 @@ pub struct RecipeHooks {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schemars(default))]
     pub before_send: Vec<Hook>,
+    /// Hooks that run after the request reaches a terminal outcome, regardless
+    /// of success, failure, or cancellation. These are "finally" hooks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(default))]
+    pub after_complete: Vec<Hook>,
 }
 
 impl RecipeHooks {
     /// Are there no hooks configured?
     pub fn is_empty(&self) -> bool {
-        self.before_send.is_empty()
+        self.before_send.is_empty() && self.after_complete.is_empty()
     }
 }
 

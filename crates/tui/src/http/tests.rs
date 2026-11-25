@@ -542,3 +542,93 @@ fn create_exchange(
     store.database.insert_exchange(&exchange).unwrap();
     exchange
 }
+
+
+/// after_complete should preserve the original terminal outcome and merge hooks
+#[rstest]
+fn test_after_complete_preserves_outcome(mut store: RequestStore) {
+    use slumber_core::http::{HookExecution, HookPhase, HookRuns, HookStatus};
+    use slumber_core::collection::Hook;
+
+    let profile_id = ProfileId::factory(());
+    let recipe_id = RecipeId::factory(());
+    let exchange = create_exchange(&store, Some(&profile_id), Some(&recipe_id));
+    let request_id = exchange.id;
+    store.requests.insert(
+        request_id,
+        RequestState::Response {
+            exchange,
+            hooks: HookRuns::default(),
+        },
+    );
+
+    let hook = Hook {
+        command: vec!["echo".into(), "cleanup".into()],
+        continue_on_error: false,
+    };
+    let mut exec = HookExecution::running(HookPhase::AfterComplete, &hook);
+    exec.status = HookStatus::Success;
+    exec.end_time = Some(exec.start_time);
+    let hooks = HookRuns {
+        executions: vec![exec],
+    };
+
+    let state = store.start_after_complete(request_id, hooks.clone(), None);
+    assert!(matches!(state, RequestState::AfterCompleteRunning { .. }));
+
+    let state = store.finish_after_complete(request_id, hooks.clone());
+    assert!(matches!(state, RequestState::Response { .. }));
+    assert_eq!(state.hooks(), Some(&hooks));
+}
+
+/// Hook failure before send should be represented as HookFailed with hooks
+#[rstest]
+fn test_hook_failed_state_preserves_hooks(mut store: RequestStore) {
+    use slumber_core::http::{HookExecution, HookPhase, HookRuns, HookStatus};
+    use slumber_core::collection::Hook;
+
+    let profile_id = ProfileId::factory(());
+    let recipe_id = RecipeId::factory(());
+    let request = Arc::new(RequestRecord::factory((
+        Some(profile_id),
+        recipe_id,
+    )));
+    let request_id = request.id;
+    store.requests.insert(
+        request_id,
+        RequestState::HookRunning {
+            request,
+            start_time: Utc::now(),
+            hooks: HookRuns::default(),
+            cancel_token: None,
+        },
+    );
+
+    let hook = Hook {
+        command: vec!["sh".into(), "-c".into(), "exit 1".into()],
+        continue_on_error: false,
+    };
+    let mut exec = HookExecution::running(HookPhase::BeforeSend, &hook);
+    exec.status = HookStatus::Failed {
+        exit_code: Some(1),
+        error: None,
+    };
+    exec.end_time = Some(exec.start_time);
+    let hooks = HookRuns {
+        executions: vec![exec],
+    };
+
+    let state = store.hook_failed(
+        request_id,
+        hooks.clone(),
+        "Blocked before send: Hook failed (sh -c exit 1) with exit code 1"
+            .to_owned(),
+    );
+    match state {
+        RequestState::HookFailed { hooks: h, error, .. } => {
+            assert_eq!(h, &hooks);
+            assert!(error.contains("Blocked before send"));
+        }
+        other => panic!("unexpected state: {other:?}"),
+    }
+}

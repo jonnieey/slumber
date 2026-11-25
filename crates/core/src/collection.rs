@@ -494,6 +494,9 @@ requests:
         - command: ["echo", "hello"]
         - command: ["sh", "-c", "exit 0"]
           continue_on_error: true
+      after_complete:
+        - command: ["echo", "cleanup"]
+          continue_on_error: true
 "#;
         let collection = Collection::parse(yaml).unwrap();
         let recipe = collection.recipes.try_get_recipe(&"r1".into()).unwrap();
@@ -514,6 +517,10 @@ requests:
                         continue_on_error: true,
                     },
                 ],
+                after_complete: vec![crate::collection::Hook {
+                    command: vec!["echo".into(), "cleanup".into()],
+                    continue_on_error: true,
+                }],
             }
         );
     }
