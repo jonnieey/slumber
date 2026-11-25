@@ -16,9 +16,11 @@ use slumber_core::{
     },
     database::{CollectionDatabase, Database},
     http::{
-        BodyOverride, BuildFieldOverride, BuildOptions, Exchange, HttpEngine,
-        RequestBody, RequestRecord, RequestSeed, ResponseRecord,
-        StoredRequestError, TriggeredRequestError,
+        BodyOverride, BuildFieldOverride, BuildOptions, Exchange,
+        HookExecution, HookLifecycleReporter, HookRuns, HookStatus,
+        HookedRequestOutcome, HttpEngine, RequestBody, RequestRecord,
+        RequestSeed, ResponseRecord, StoredRequestError, TriggeredRequestError,
+        execute_request_with_hooks,
     },
     render::{HttpProvider, TemplateContext},
     util::MaybeStr,
@@ -32,6 +34,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
+use tokio_util::sync::CancellationToken;
 
 /// Exit code to return when `exit_status` flag is set and the HTTP response has
 /// an error status code
@@ -237,13 +240,107 @@ pub struct DisplayExchangeCommand {
     output: Option<PathBuf>,
 }
 
+struct CliHookReporter {
+    verbose: bool,
+}
+
+impl CliHookReporter {
+    fn new(verbose: bool) -> Self {
+        Self { verbose }
+    }
+
+    fn print_execution(&self, execution: &HookExecution) {
+        let failed = matches!(execution.status, HookStatus::Failed { .. });
+        let cancelled = matches!(execution.status, HookStatus::Cancelled);
+        if !self.verbose && !failed && !cancelled {
+            return;
+        }
+
+        let phase = execution.phase.label();
+        let status = match &execution.status {
+            HookStatus::Running => "running".to_owned(),
+            HookStatus::Success => "success".to_owned(),
+            HookStatus::Failed { exit_code, error } => {
+                let mut msg = match exit_code {
+                    Some(code) => format!("failed (exit {code})"),
+                    None => "failed".to_owned(),
+                };
+                if let Some(error) = error {
+                    msg.push_str(&format!(": {error}"));
+                }
+                msg
+            }
+            HookStatus::Cancelled => "cancelled".to_owned(),
+        };
+        let command = execution.command.join(" ");
+        let duration = execution.duration().as_millis();
+        eprintln!("> hook {phase}: `{command}` -> {status} [{duration}ms]");
+
+        let show_output = self.verbose || failed || cancelled;
+        if show_output {
+            if !execution.stdout.is_empty() || execution.stdout_truncated {
+                eprintln!(
+                    "> hook stdout: {}{}",
+                    String::from_utf8_lossy(&execution.stdout),
+                    if execution.stdout_truncated {
+                        " [truncated]"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            if !execution.stderr.is_empty() || execution.stderr_truncated {
+                eprintln!(
+                    "> hook stderr: {}{}",
+                    String::from_utf8_lossy(&execution.stderr),
+                    if execution.stderr_truncated {
+                        " [truncated]"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+    }
+}
+
+impl HookLifecycleReporter for CliHookReporter {
+    fn on_hook_update(
+        &self,
+        _request_id: slumber_core::http::RequestId,
+        execution: HookExecution,
+    ) {
+        if !execution.status.is_running() {
+            self.print_execution(&execution);
+        }
+    }
+
+    fn on_hook_failed(
+        &self,
+        _request_id: slumber_core::http::RequestId,
+        _hooks: HookRuns,
+        error: String,
+    ) {
+        eprintln!("! hook failed: {error}");
+    }
+
+    fn on_after_response_hook_failed(
+        &self,
+        _request_id: slumber_core::http::RequestId,
+        _hooks: HookRuns,
+        error: String,
+    ) {
+        eprintln!("! hook failed: {error}");
+    }
+}
+
 impl Subcommand for RequestCommand {
     async fn execute(mut self, global: GlobalArgs) -> anyhow::Result<ExitCode> {
         // Don't execute sub-requests in a dry run
         let trigger_dependencies = !self.dry_run;
         let (database, http_engine, seed, template_context) = self
             .build_request
-            .build_seed(global, trigger_dependencies)?;
+            .build_seed(global, trigger_dependencies, self.display.verbose)?;
         let ticket = http_engine.build(seed, &template_context).await.map_err(
             |error| {
                 // If the build failed because triggered requests are disabled,
@@ -264,21 +361,59 @@ impl Subcommand for RequestCommand {
             // here.
             self.display.verbose = true;
             self.display.write_request(ticket.record());
-            Ok(ExitCode::SUCCESS)
-        } else {
-            self.display.write_request(ticket.record());
+            return Ok(ExitCode::SUCCESS);
+        }
 
-            // Run the request
-            let persist_to = if self.persist { Some(database) } else { None };
-            let exchange = ticket.send(persist_to).await?;
-            let status = exchange.response.status;
+        self.display.write_request(ticket.record());
 
-            self.display.write_response(&exchange.response)?;
+        let recipe_id = ticket.record().recipe_id.clone();
+        let hooks = template_context
+            .collection
+            .recipes
+            .get_recipe(&recipe_id)
+            .map(|recipe| recipe.hooks.clone())
+            .unwrap_or_default();
+        let collection_root = template_context.root_dir.clone();
+        let persist_to = if self.persist { Some(database) } else { None };
+        let reporter = CliHookReporter::new(self.display.verbose);
+        let cancel = CancellationToken::new();
 
-            if self.exit_status && status.as_u16() >= 400 {
-                Ok(ExitCode::from(HTTP_ERROR_EXIT_CODE))
-            } else {
-                Ok(ExitCode::SUCCESS)
+        let outcome = execute_request_with_hooks(
+            ticket,
+            &hooks,
+            &collection_root,
+            &cancel,
+            persist_to,
+            &reporter,
+        )
+        .await;
+
+        match outcome {
+            HookedRequestOutcome::Success(exchange) => {
+                self.display.write_response(&exchange.response)?;
+                if self.exit_status && exchange.response.status.as_u16() >= 400
+                {
+                    Ok(ExitCode::from(HTTP_ERROR_EXIT_CODE))
+                } else {
+                    Ok(ExitCode::SUCCESS)
+                }
+            }
+            HookedRequestOutcome::RequestError { error, .. } => {
+                Err(anyhow!("{error}"))
+            }
+            HookedRequestOutcome::BeforeSendBlocked { error, .. } => {
+                Err(anyhow!(error))
+            }
+            HookedRequestOutcome::Cancelled { .. } => {
+                Err(anyhow!("Request cancelled"))
+            }
+            HookedRequestOutcome::AfterResponseHookFailed {
+                exchange,
+                error,
+                ..
+            } => {
+                self.display.write_response(&exchange.response)?;
+                Err(anyhow!(error))
             }
         }
     }
@@ -297,10 +432,12 @@ impl BuildRequestCommand {
     ///   HTTP engine's config.
     /// - `trigger_dependencies`: Whether chained requests can be executed if
     ///   their triggers apply
+    /// - `verbose`: Whether hook output should be reported verbosely
     pub fn build_seed(
         self,
         global: GlobalArgs,
         trigger_dependencies: bool,
+        verbose: bool,
     ) -> anyhow::Result<(
         CollectionDatabase,
         HttpEngine,
@@ -378,6 +515,7 @@ impl BuildRequestCommand {
                 database: database.clone(),
                 http_engine: http_engine.clone(),
                 trigger_dependencies,
+                verbose,
             }),
             overrides: self
                 .overrides
@@ -483,6 +621,7 @@ struct CliHttpProvider {
     database: CollectionDatabase,
     http_engine: HttpEngine,
     trigger_dependencies: bool,
+    verbose: bool,
 }
 
 #[async_trait(?Send)]
@@ -502,13 +641,45 @@ impl HttpProvider for CliHttpProvider {
         seed: RequestSeed,
         template_context: &TemplateContext,
     ) -> Result<Exchange, TriggeredRequestError> {
-        if self.trigger_dependencies {
-            let ticket = self.http_engine.build(seed, template_context).await?;
-            // Triggered requests are never persisted here
-            let exchange = ticket.send(None).await?;
-            Ok(exchange)
-        } else {
-            Err(TriggeredRequestError::NotAllowed)
+        if !self.trigger_dependencies {
+            return Err(TriggeredRequestError::NotAllowed);
+        }
+
+        let recipe_id = seed.recipe_id.clone();
+        let ticket = self.http_engine.build(seed, template_context).await?;
+        let hooks = template_context
+            .collection
+            .recipes
+            .get_recipe(&recipe_id)
+            .map(|recipe| recipe.hooks.clone())
+            .unwrap_or_default();
+        let reporter = CliHookReporter::new(self.verbose);
+        let cancel = CancellationToken::new();
+
+        let outcome = execute_request_with_hooks(
+            ticket,
+            &hooks,
+            &template_context.root_dir,
+            &cancel,
+            None, // Triggered requests are never persisted here
+            &reporter,
+        )
+        .await;
+
+        match outcome {
+            HookedRequestOutcome::Success(exchange) => Ok(exchange),
+            HookedRequestOutcome::RequestError { error, .. } => {
+                Err(TriggeredRequestError::Send(error))
+            }
+            HookedRequestOutcome::BeforeSendBlocked { error, .. } => {
+                Err(TriggeredRequestError::Hook(error))
+            }
+            HookedRequestOutcome::Cancelled { .. } => Err(
+                TriggeredRequestError::Hook("Hook execution cancelled".into()),
+            ),
+            HookedRequestOutcome::AfterResponseHookFailed {
+                exchange, ..
+            } => Ok(exchange),
         }
     }
 }

@@ -18,6 +18,53 @@ A request recipe defines how to make a particular request. For a REST API, you'l
 | `authentication` | [`Authentication`](./authentication.md)                            | Authentication scheme                                                         | `null`                 |
 | `body`           | [`RecipeBody`](./recipe_body.md)                                   | HTTP request body                                                             | `null`                 |
 | `persist`        | `boolean`                                                          | Enable/disable request persistence. [Read more](../../user_guide/database.md) | `true`                 |
+| `hooks`          | [`Hooks`](#hooks)                                                  | Shell commands to run around request execution                                 | `{}`                   |
+
+## Hooks
+
+Hooks run shell commands around a request's lifecycle. Each hook is an argv list (`command: [program, arg, ...]`) executed with no shell, in the collection root directory.
+
+### Phases
+
+| Phase            | When it runs                                              | Failure behavior                                      |
+| ---------------- | --------------------------------------------------------- | ----------------------------------------------------- |
+| `before_send`    | After the request is built, before it is sent             | Fails the request unless `continue_on_error: true`    |
+| `after_response` | After a response is received, before finalization         | Marks the exchange as hook-failed unless `continue_on_error: true` |
+| `after_complete` | After the request reaches a terminal outcome (finally)    | Does not replace the original request outcome         |
+
+`after_complete` always runs when any hook phase is configured, including when the request is cancelled, fails to send, or a `before_send` hook blocks it.
+
+### Hook fields
+
+| Field               | Type            | Description                                                            | Default |
+| ------------------- | --------------- | ---------------------------------------------------------------------- | ------- |
+| `command`           | `string[]`      | Command argv. The first element is the program.                        | Required |
+| `continue_on_error` | `boolean`       | Continue to the next hook/request step after this hook fails.          | `false`  |
+
+### Hook context
+
+Hooks receive JSON context on stdin. The payload includes `phase`, request metadata, and outcome information for `after_response` and `after_complete` hooks. Hook environment variables also include phase/outcome metadata such as `SLUMBER_HOOK_PHASE`.
+
+### Execution paths
+
+Hooks run consistently for normal TUI sends, resends from history, CLI request execution, and template-triggered/chained request paths. CLI execution surfaces hook phase/status and failure details; hook output is shown on failure and in verbose mode.
+
+### Example
+
+```yaml
+requests:
+  create_user:
+    method: POST
+    url: "{{ host }}/users"
+    hooks:
+      before_send:
+        - command: [./scripts/check-auth.sh]
+      after_response:
+        - command: [./scripts/validate-response.sh]
+          continue_on_error: true
+      after_complete:
+        - command: [./scripts/cleanup.sh]
+```
 
 ## Folder Fields
 

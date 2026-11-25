@@ -513,3 +513,147 @@ async fn test_set_collection_name() {
 fn echo_body(req: &Request) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_bytes(req.body.clone())
 }
+
+/// Hooks run for CLI request execution and surface phase/status/failure
+#[tokio::test]
+async fn test_request_hooks_cli_verbose_and_failure() {
+    let server = MockServer::start().await;
+    let host = server.uri();
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path("/hooked"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+        .mount(&server)
+        .await;
+
+    let dir = slumber_util::temp_dir();
+    std::fs::write(
+        dir.join("slumber.yml"),
+        format!(
+            r#"
+profiles:
+  p:
+    data:
+      host: {host}
+requests:
+  hooked:
+    method: GET
+    url: "{{{{host}}}}/hooked"
+    hooks:
+      before_send:
+        - command: [sh, -c, "printf before"]
+      after_response:
+        - command: [sh, -c, "printf after"]
+      after_complete:
+        - command: [sh, -c, "printf done"]
+"#
+        ),
+    )
+    .unwrap();
+
+    let (mut command, _data_dir) = common::slumber();
+    command
+        .current_dir(&*dir)
+        .args(["request", "hooked", "--profile", "p", "--verbose"])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("hook BEFORE_SEND"))
+        .stderr(predicates::str::contains("hook AFTER_RESPONSE"))
+        .stderr(predicates::str::contains("hook AFTER_COMPLETE"));
+}
+
+/// A failing before_send hook blocks CLI request execution
+#[tokio::test]
+async fn test_request_hook_before_send_blocks_cli() {
+    let server = MockServer::start().await;
+    let host = server.uri();
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path("/hooked"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let dir = slumber_util::temp_dir();
+    std::fs::write(
+        dir.join("slumber.yml"),
+        format!(
+            r#"
+profiles:
+  p:
+    data:
+      host: {host}
+requests:
+  hooked:
+    method: GET
+    url: "{{{{host}}}}/hooked"
+    hooks:
+      before_send:
+        - command: [sh, -c, "printf boom >&2; exit 7"]
+      after_complete:
+        - command: [sh, -c, "printf done"]
+"#
+        ),
+    )
+    .unwrap();
+
+    let (mut command, _data_dir) = common::slumber();
+    command
+        .current_dir(&*dir)
+        .args(["request", "hooked", "--profile", "p", "--verbose"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("Blocked before send"))
+        .stderr(predicates::str::contains("boom"))
+        .stderr(predicates::str::contains("hook AFTER_COMPLETE"));
+}
+
+/// Hooks run for CLI triggered/chained request execution
+#[tokio::test]
+async fn test_request_hooks_cli_triggered_request() {
+    let server = MockServer::start().await;
+    let host = server.uri();
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path("/upstream"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("user1"))
+        .mount(&server)
+        .await;
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path("/downstream/user1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+        .mount(&server)
+        .await;
+
+    let dir = slumber_util::temp_dir();
+    std::fs::write(
+        dir.join("slumber.yml"),
+        format!(
+            r#"
+profiles:
+  p:
+    data:
+      host: {host}
+requests:
+  upstream:
+    method: GET
+    url: "{{{{host}}}}/upstream"
+    hooks:
+      before_send:
+        - command: [sh, -c, "printf upstream-hook >&2"]
+  downstream:
+    method: GET
+    url: "{{{{host}}}}/downstream/{{{{ response('upstream', trigger='always') }}}}"
+"#
+        ),
+    )
+    .unwrap();
+
+    let (mut command, _data_dir) = common::slumber();
+    command
+        .current_dir(&*dir)
+        .args(["request", "downstream", "--profile", "p", "--verbose"])
+        .assert()
+        .success()
+        .stdout("ok")
+        .stderr(predicates::str::contains("upstream-hook"))
+        .stderr(predicates::str::contains("hook BEFORE_SEND"));
+}

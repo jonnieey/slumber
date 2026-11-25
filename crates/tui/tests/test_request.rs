@@ -4,9 +4,9 @@ use crate::common::{Runner, TestBackend, backend, collection_file};
 use itertools::Itertools;
 use rstest::rstest;
 use slumber_core::{
-    collection::{Collection, Recipe, RecipeId},
+    collection::{Collection, Hook, Recipe, RecipeHooks, RecipeId},
     database::{CollectionDatabase, ProfileFilter},
-    http::HttpMethod,
+    http::{HookPhase, HookStatus, HttpMethod},
     test_util::by_id,
 };
 use slumber_template::Template;
@@ -248,4 +248,82 @@ fn assert_persisted(database: &CollectionDatabase, expected: &[RecipeId]) {
         .map(|exchange| exchange.recipe_id)
         .collect_vec();
     assert_eq!(actual, expected);
+}
+
+/// Resend should preserve hook semantics
+#[rstest]
+#[tokio::test]
+async fn test_resend_runs_hooks(backend: TestBackend, data_dir: DataDir) {
+    let server = MockServer::start().await;
+
+    let hook_file = data_dir.join("hook-ran.txt");
+    let collection = Collection {
+        recipes: by_id([Recipe {
+            id: "textBody".into(),
+            url: url(&server, "/textBody"),
+            method: HttpMethod::Post,
+            body: Some("body data".into()),
+            hooks: RecipeHooks {
+                before_send: vec![Hook {
+                    command: vec![
+                        "sh".into(),
+                        "-c".into(),
+                        format!(
+                            "python3 -c 'import json,sys; print(json.load(sys.stdin)[\"request\"][\"id\"], end=\"\")' > {}",
+                            hook_file.display()
+                        ),
+                    ],
+                    continue_on_error: false,
+                }],
+                ..RecipeHooks::default()
+            },
+            ..Recipe::factory(())
+        }])
+        .into(),
+        ..Collection::factory(())
+    };
+    let collection_path = collection_file(&data_dir, &collection);
+    let tui = Tui::new(backend, Some(collection_path)).unwrap();
+
+    // Run the first request
+    let mock_guard = mock_text_body().mount_as_scoped(&server).await;
+    let tui = Runner::new(tui)
+        .send_request(0)
+        .wait_for_request(mock_guard)
+        .await
+        .done()
+        .await;
+
+    let exchange1 = tui
+        .database()
+        .get_latest_request(ProfileFilter::All, &"textBody".into())
+        .unwrap()
+        .expect("Request not in DB");
+    assert_eq!(exchange1.hooks.executions.len(), 1);
+    assert_eq!(exchange1.hooks.executions[0].phase, HookPhase::BeforeSend);
+    assert_eq!(exchange1.hooks.executions[0].status, HookStatus::Success);
+    let first_hook_request_id = std::fs::read_to_string(&hook_file).unwrap();
+
+    // Resend that request - hook should run again with the executed request
+    let mock_guard = mock_text_body().mount_as_scoped(&server).await;
+    let tui = Runner::new(tui)
+        .send_key(KeyCode::Char('2')) // Select Request/Response pane
+        .action(&[4]) // Resend Request action
+        .wait_for_request(mock_guard)
+        .await
+        .done()
+        .await;
+
+    let exchange2 = tui
+        .database()
+        .get_latest_request(ProfileFilter::All, &"textBody".into())
+        .unwrap()
+        .expect("Request not in DB");
+    assert_ne!(exchange1.id, exchange2.id);
+    assert_eq!(exchange2.hooks.executions.len(), 1);
+    assert_eq!(exchange2.hooks.executions[0].phase, HookPhase::BeforeSend);
+    assert_eq!(exchange2.hooks.executions[0].status, HookStatus::Success);
+    let second_hook_request_id = std::fs::read_to_string(&hook_file).unwrap();
+    assert_eq!(second_hook_request_id, exchange2.id.to_string());
+    assert_ne!(first_hook_request_id, second_hook_request_id);
 }

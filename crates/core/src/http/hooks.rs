@@ -2,7 +2,8 @@
 
 use crate::{
     collection::{Hook, RecipeHooks},
-    http::RequestRecord,
+    database::CollectionDatabase,
+    http::{Exchange, RequestError, RequestId, RequestRecord, RequestTicket},
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -11,6 +12,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{io::AsyncWriteExt, process::Command};
@@ -514,6 +516,406 @@ pub async fn run_after_complete_hooks(
         executions,
         abort_error: None,
         cancelled: false,
+    }
+}
+
+/// Events emitted by [execute_request_with_hooks] so callers can update UI or
+/// report progress. All methods have default no-op behavior except those needed
+/// by the caller.
+pub trait HookLifecycleReporter {
+    /// Before-send hooks are starting for this request.
+    fn on_before_send_running(&self, _request: &Arc<RequestRecord>) {}
+    /// A hook execution started or was updated.
+    fn on_hook_update(
+        &self,
+        _request_id: RequestId,
+        _execution: HookExecution,
+    ) {
+    }
+    /// Before-send hooks failed and the request was not sent.
+    fn on_hook_failed(
+        &self,
+        _request_id: RequestId,
+        _hooks: HookRuns,
+        _error: String,
+    ) {
+    }
+    /// The HTTP request is being sent.
+    fn on_loading(&self, _request: &Arc<RequestRecord>) {}
+    /// Response received; after_response hooks are holding finalization.
+    fn on_after_response_running(
+        &self,
+        _exchange: Exchange,
+        _hooks: HookRuns,
+        _cancel_token: Option<CancellationToken>,
+    ) {
+    }
+    /// After_response hooks completed successfully.
+    fn on_after_response_finished(
+        &self,
+        _request_id: RequestId,
+        _hooks: HookRuns,
+    ) {
+    }
+    /// After_response hook failed/cancelled; response remains inspectable.
+    fn on_after_response_hook_failed(
+        &self,
+        _request_id: RequestId,
+        _hooks: HookRuns,
+        _error: String,
+    ) {
+    }
+    /// After_complete hooks are running.
+    fn on_after_complete_running(
+        &self,
+        _request_id: RequestId,
+        _hooks: HookRuns,
+        _cancel_token: Option<CancellationToken>,
+    ) {
+    }
+    /// After_complete hooks finished.
+    fn on_after_complete_finished(
+        &self,
+        _request_id: RequestId,
+        _hooks: HookRuns,
+    ) {
+    }
+    /// Request reached a terminal transport outcome with no after_response
+    /// hold phase. For successful responses with after_response hooks, callers
+    /// observe `on_after_response_running`/finished/failed instead.
+    fn on_complete(&self, _result: Result<Exchange, Arc<RequestError>>) {}
+}
+
+/// Outcome of [execute_request_with_hooks].
+#[derive(Debug)]
+pub enum HookedRequestOutcome {
+    /// Request completed and no after_response hook failure occurred.
+    Success(Exchange),
+    /// Request failed during transport/send/receive.
+    RequestError {
+        error: Arc<RequestError>,
+        hooks: HookRuns,
+    },
+    /// A before_send hook blocked the request.
+    BeforeSendBlocked {
+        request: Arc<RequestRecord>,
+        hooks: HookRuns,
+        error: String,
+    },
+    /// Request was cancelled before or during hook/request execution.
+    Cancelled {
+        request: Arc<RequestRecord>,
+        hooks: HookRuns,
+    },
+    /// Response was received, but an after_response hook failed/cancelled.
+    /// The exchange remains available for inspection/persistence.
+    AfterResponseHookFailed {
+        exchange: Exchange,
+        hooks: HookRuns,
+        error: String,
+    },
+}
+
+/// Execute a built request with the full hook lifecycle.
+///
+/// Lifecycle: before_send -> send -> after_response (hold) -> after_complete.
+/// `after_complete` always runs when any hook phase is configured, even if the
+/// request or an earlier hook phase fails/cancels. Hook execution records are
+/// persisted when `persist_to` is provided.
+pub async fn execute_request_with_hooks(
+    ticket: RequestTicket,
+    hooks: &RecipeHooks,
+    collection_root: &Path,
+    cancel: &CancellationToken,
+    persist_to: Option<CollectionDatabase>,
+    reporter: &impl HookLifecycleReporter,
+) -> HookedRequestOutcome {
+    let request = Arc::clone(ticket.record());
+    let request_id = request.id;
+    let hook_lifecycle_started = !hooks.before_send.is_empty()
+        || !hooks.after_response.is_empty()
+        || !hooks.after_complete.is_empty();
+    let mut hook_runs = HookRuns::default();
+
+    async fn run_after_complete_phase(
+        hook_runs: &mut HookRuns,
+        outcome: HookOutcome,
+        hooks: &RecipeHooks,
+        collection_root: &Path,
+        request: &Arc<RequestRecord>,
+        cancel: &CancellationToken,
+        persist_to: &Option<CollectionDatabase>,
+        reporter: &impl HookLifecycleReporter,
+    ) {
+        let request_id = request.id;
+        if hooks.after_complete.is_empty() {
+            if let Some(db) = persist_to
+                && !hook_runs.is_empty()
+                && let Err(err) =
+                    db.insert_hook_executions(request_id, hook_runs)
+            {
+                warn!(error = %err, "Failed to persist hook executions");
+            }
+            return;
+        }
+
+        reporter.on_after_complete_running(
+            request_id,
+            hook_runs.clone(),
+            Some(cancel.clone()),
+        );
+        let result = run_after_complete_hooks(
+            hooks,
+            HookRunContext {
+                collection_root,
+                request,
+            },
+            &outcome,
+            cancel,
+            |execution| {
+                reporter.on_hook_update(request_id, execution);
+            },
+        )
+        .await;
+        hook_runs.executions.extend(result.executions);
+        reporter.on_after_complete_finished(request_id, hook_runs.clone());
+        if let Some(db) = persist_to
+            && !hook_runs.is_empty()
+            && let Err(err) = db.insert_hook_executions(request_id, hook_runs)
+        {
+            warn!(error = %err, "Failed to persist hook executions");
+        }
+    }
+
+    // before_send
+    if !hooks.before_send.is_empty() {
+        reporter.on_before_send_running(&request);
+        let hook_result = run_before_send_hooks(
+            hooks,
+            HookRunContext {
+                collection_root,
+                request: &request,
+            },
+            cancel,
+            |execution| {
+                reporter.on_hook_update(request_id, execution);
+            },
+        )
+        .await;
+        hook_runs.executions.extend(hook_result.executions);
+
+        if hook_result.cancelled {
+            if hook_lifecycle_started {
+                run_after_complete_phase(
+                    &mut hook_runs,
+                    HookOutcome::Cancelled,
+                    hooks,
+                    collection_root,
+                    &request,
+                    cancel,
+                    &persist_to,
+                    reporter,
+                )
+                .await;
+            }
+            return HookedRequestOutcome::Cancelled {
+                request,
+                hooks: hook_runs,
+            };
+        }
+        if let Some(error) = hook_result.abort_error {
+            let blocked_error = format!("Blocked before send: {error}");
+            reporter.on_hook_failed(
+                request_id,
+                hook_runs.clone(),
+                blocked_error.clone(),
+            );
+            if hook_lifecycle_started {
+                run_after_complete_phase(
+                    &mut hook_runs,
+                    HookOutcome::BeforeSendFailed {
+                        error: blocked_error.clone(),
+                    },
+                    hooks,
+                    collection_root,
+                    &request,
+                    cancel,
+                    &persist_to,
+                    reporter,
+                )
+                .await;
+            }
+            return HookedRequestOutcome::BeforeSendBlocked {
+                request,
+                hooks: hook_runs,
+                error: blocked_error,
+            };
+        }
+    }
+
+    // Send
+    reporter.on_loading(&request);
+    let send_result = tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        result = ticket.send(persist_to.clone()) => Some(result.map_err(Arc::new)),
+    };
+
+    let Some(result) = send_result else {
+        if hook_lifecycle_started {
+            run_after_complete_phase(
+                &mut hook_runs,
+                HookOutcome::Cancelled,
+                hooks,
+                collection_root,
+                &request,
+                cancel,
+                &persist_to,
+                reporter,
+            )
+            .await;
+        }
+        return HookedRequestOutcome::Cancelled {
+            request,
+            hooks: hook_runs,
+        };
+    };
+
+    match result {
+        Ok(exchange) => {
+            if hooks.after_response.is_empty() {
+                reporter.on_complete(Ok(exchange.clone()));
+                if hook_lifecycle_started {
+                    run_after_complete_phase(
+                        &mut hook_runs,
+                        HookOutcome::Success {
+                            status: exchange.response.status.as_u16(),
+                        },
+                        hooks,
+                        collection_root,
+                        &request,
+                        cancel,
+                        &persist_to,
+                        reporter,
+                    )
+                    .await;
+                }
+                HookedRequestOutcome::Success(exchange)
+            } else {
+                reporter.on_after_response_running(
+                    exchange.clone(),
+                    hook_runs.clone(),
+                    Some(cancel.clone()),
+                );
+                let hook_result = run_after_response_hooks(
+                    hooks,
+                    HookRunContext {
+                        collection_root,
+                        request: &request,
+                    },
+                    &HookOutcome::Success {
+                        status: exchange.response.status.as_u16(),
+                    },
+                    cancel,
+                    |execution| {
+                        reporter.on_hook_update(request_id, execution);
+                    },
+                )
+                .await;
+                hook_runs.executions.extend(hook_result.executions);
+
+                if hook_result.cancelled {
+                    let error = "Hook execution cancelled".to_owned();
+                    reporter.on_after_response_hook_failed(
+                        request_id,
+                        hook_runs.clone(),
+                        error.clone(),
+                    );
+                    run_after_complete_phase(
+                        &mut hook_runs,
+                        HookOutcome::Cancelled,
+                        hooks,
+                        collection_root,
+                        &request,
+                        cancel,
+                        &persist_to,
+                        reporter,
+                    )
+                    .await;
+                    HookedRequestOutcome::AfterResponseHookFailed {
+                        exchange,
+                        hooks: hook_runs,
+                        error,
+                    }
+                } else if let Some(error) = hook_result.abort_error {
+                    let error = format!("After response hook failed: {error}");
+                    reporter.on_after_response_hook_failed(
+                        request_id,
+                        hook_runs.clone(),
+                        error.clone(),
+                    );
+                    run_after_complete_phase(
+                        &mut hook_runs,
+                        HookOutcome::AfterResponseFailed {
+                            error: error.clone(),
+                        },
+                        hooks,
+                        collection_root,
+                        &request,
+                        cancel,
+                        &persist_to,
+                        reporter,
+                    )
+                    .await;
+                    HookedRequestOutcome::AfterResponseHookFailed {
+                        exchange,
+                        hooks: hook_runs,
+                        error,
+                    }
+                } else {
+                    reporter.on_after_response_finished(
+                        request_id,
+                        hook_runs.clone(),
+                    );
+                    run_after_complete_phase(
+                        &mut hook_runs,
+                        HookOutcome::Success {
+                            status: exchange.response.status.as_u16(),
+                        },
+                        hooks,
+                        collection_root,
+                        &request,
+                        cancel,
+                        &persist_to,
+                        reporter,
+                    )
+                    .await;
+                    HookedRequestOutcome::Success(exchange)
+                }
+            }
+        }
+        Err(error) => {
+            reporter.on_complete(Err(Arc::clone(&error)));
+            if hook_lifecycle_started {
+                run_after_complete_phase(
+                    &mut hook_runs,
+                    HookOutcome::RequestError {
+                        error: error.to_string(),
+                    },
+                    hooks,
+                    collection_root,
+                    &request,
+                    cancel,
+                    &persist_to,
+                    reporter,
+                )
+                .await;
+            }
+            HookedRequestOutcome::RequestError {
+                error,
+                hooks: hook_runs,
+            }
+        }
     }
 }
 

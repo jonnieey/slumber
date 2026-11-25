@@ -1101,6 +1101,10 @@ pub enum TriggeredRequestError {
     /// Chained request was triggered, sent and failed
     #[error(transparent)]
     Send(#[from] Arc<RequestError>),
+
+    /// Request was blocked or failed by hook lifecycle
+    #[error("{0}")]
+    Hook(String),
 }
 
 impl From<RequestBuildError> for TriggeredRequestError {

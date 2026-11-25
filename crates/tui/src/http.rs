@@ -12,16 +12,17 @@ use slumber_core::{
     collection::{ProfileId, RecipeId},
     database::{CollectionDatabase, DatabaseError, ProfileFilter},
     http::{
-        BuildOptions, Exchange, ExchangeSummary, HookExecution, HookRuns,
-        HttpEngine, RequestBuildError, RequestError, RequestId, RequestRecord,
-        RequestSeed, StoredRequestError, TriggeredRequestError,
+        BuildOptions, Exchange, ExchangeSummary, HookExecution,
+        HookLifecycleReporter, HookRuns, HookedRequestOutcome, HttpEngine,
+        RequestBuildError, RequestError, RequestId, RequestRecord, RequestSeed,
+        StoredRequestError, TriggeredRequestError, execute_request_with_hooks,
     },
     render::{HttpProvider, TemplateContext},
 };
 use std::{
     collections::{HashMap, hash_map::Entry},
     fmt::Debug,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::sync::oneshot;
@@ -801,6 +802,7 @@ pub struct TuiHttpProvider {
     /// Are we rendering request previews, or the real deal? This controls
     /// whether we'll send triggered requests or not
     preview: bool,
+    collection_root: PathBuf,
 }
 
 impl TuiHttpProvider {
@@ -809,12 +811,14 @@ impl TuiHttpProvider {
         messages_tx: MessageSender,
         persist_to: Option<CollectionDatabase>,
         preview: bool,
+        collection_root: PathBuf,
     ) -> Self {
         Self {
             http_engine,
             messages_tx,
             persist_to,
             preview,
+            collection_root,
         }
     }
 }
@@ -844,52 +848,178 @@ impl HttpProvider for TuiHttpProvider {
     ) -> Result<Exchange, TriggeredRequestError> {
         if self.preview {
             // Previews shouldn't have side effects
-            Err(TriggeredRequestError::NotAllowed)
+            return Err(TriggeredRequestError::NotAllowed);
+        }
+
+        // We'll report start updates back to the main loop as we go, so the
+        // chained request is visible in the UI. This isn't strictly
+        // necessary, but it's easy and keeps the UI in sync with the
+        // underlying state
+        let request_id = seed.id;
+        let profile_id = template_context.selected_profile.clone();
+        let recipe_id = seed.recipe_id.clone();
+        let hooks = template_context
+            .collection
+            .recipes
+            .get_recipe(&recipe_id)
+            .map(|recipe| recipe.hooks.clone())
+            .unwrap_or_default();
+        // Check if persistence is enabled for the triggered recipe
+        let persist_recipe = template_context
+            .collection
+            .recipes
+            .get_recipe(&recipe_id)
+            .is_some_and(|recipe| recipe.persist);
+        let persist_to = if persist_recipe {
+            self.persist_to.clone()
         } else {
-            // We'll report start updates back to the main loop as we go, so the
-            // chained request is visible in the UI. This isn't strictly
-            // necessary, but it's easy and keeps the UI in sync with the
-            // underlying state
-            let request_id = seed.id;
-            let profile_id = template_context.selected_profile.clone();
-            let recipe_id = seed.recipe_id.clone();
-            // Check if persistence is enabled for the triggered recipe
-            let persist_recipe = template_context
-                .collection
-                .recipes
-                .get_recipe(&recipe_id)
-                .is_some_and(|recipe| recipe.persist);
-            let persist_to = if persist_recipe {
-                self.persist_to.clone()
-            } else {
-                None
-            };
+            None
+        };
 
-            self.messages_tx.send(HttpMessage::Triggered {
-                request_id,
-                profile_id,
-                recipe_id,
-            });
+        self.messages_tx.send(HttpMessage::Triggered {
+            request_id,
+            profile_id,
+            recipe_id,
+        });
 
-            let ticket = self
-                .http_engine
-                .build(seed, template_context)
-                .await
-                .map_err(Arc::new)
-                .inspect_err(|error| {
-                    // Report error to the TUI
-                    self.messages_tx
-                        .send(HttpMessage::BuildError(Arc::clone(error)));
-                })?;
+        let ticket = self
+            .http_engine
+            .build(seed, template_context)
+            .await
+            .map_err(Arc::new)
+            .inspect_err(|error| {
+                // Report error to the TUI
+                self.messages_tx
+                    .send(HttpMessage::BuildError(Arc::clone(error)));
+            })?;
 
-            // Build successful, send it out
-            self.messages_tx
-                .send(HttpMessage::Loading(Arc::clone(ticket.record())));
+        struct TuiHookReporter {
+            messages_tx: MessageSender,
+        }
+        impl HookLifecycleReporter for TuiHookReporter {
+            fn on_before_send_running(&self, request: &Arc<RequestRecord>) {
+                self.messages_tx
+                    .send(HttpMessage::HookRunning(Arc::clone(request)));
+            }
+            fn on_hook_update(
+                &self,
+                request_id: RequestId,
+                execution: HookExecution,
+            ) {
+                self.messages_tx.send(HttpMessage::HookUpdate {
+                    request_id,
+                    execution,
+                });
+            }
+            fn on_hook_failed(
+                &self,
+                request_id: RequestId,
+                hooks: HookRuns,
+                error: String,
+            ) {
+                self.messages_tx.send(HttpMessage::HookFailed {
+                    request_id,
+                    hooks,
+                    error,
+                });
+            }
+            fn on_loading(&self, request: &Arc<RequestRecord>) {
+                self.messages_tx
+                    .send(HttpMessage::Loading(Arc::clone(request)));
+            }
+            fn on_after_response_running(
+                &self,
+                exchange: Exchange,
+                hooks: HookRuns,
+                cancel_token: Option<CancellationToken>,
+            ) {
+                self.messages_tx.send(HttpMessage::AfterResponseRunning {
+                    exchange,
+                    hooks,
+                    cancel_token,
+                });
+            }
+            fn on_after_response_finished(
+                &self,
+                request_id: RequestId,
+                hooks: HookRuns,
+            ) {
+                self.messages_tx.send(HttpMessage::AfterResponseFinished {
+                    request_id,
+                    hooks,
+                });
+            }
+            fn on_after_response_hook_failed(
+                &self,
+                request_id: RequestId,
+                hooks: HookRuns,
+                error: String,
+            ) {
+                self.messages_tx.send(HttpMessage::AfterResponseHookFailed {
+                    request_id,
+                    hooks,
+                    error,
+                });
+            }
+            fn on_after_complete_running(
+                &self,
+                request_id: RequestId,
+                hooks: HookRuns,
+                cancel_token: Option<CancellationToken>,
+            ) {
+                self.messages_tx.send(HttpMessage::AfterCompleteRunning {
+                    request_id,
+                    hooks,
+                    cancel_token,
+                });
+            }
+            fn on_after_complete_finished(
+                &self,
+                request_id: RequestId,
+                hooks: HookRuns,
+            ) {
+                self.messages_tx.send(HttpMessage::AfterCompleteFinished {
+                    request_id,
+                    hooks,
+                });
+            }
+            fn on_complete(&self, result: Result<Exchange, Arc<RequestError>>) {
+                self.messages_tx.send(HttpMessage::Complete(result));
+            }
+        }
 
-            // Clone the exchange so we can put it in the store and return it
-            let result = ticket.send(persist_to).await.map_err(Arc::new);
-            self.messages_tx.send(HttpMessage::Complete(result.clone()));
-            result.map_err(TriggeredRequestError::Send)
+        let reporter = TuiHookReporter {
+            messages_tx: self.messages_tx.clone(),
+        };
+        let cancel = CancellationToken::new();
+        let outcome = execute_request_with_hooks(
+            ticket,
+            &hooks,
+            &self.collection_root,
+            &cancel,
+            persist_to,
+            &reporter,
+        )
+        .await;
+
+        match outcome {
+            HookedRequestOutcome::Success(exchange) => Ok(exchange),
+            HookedRequestOutcome::RequestError { error, .. } => {
+                Err(TriggeredRequestError::Send(error))
+            }
+            HookedRequestOutcome::BeforeSendBlocked { error, .. } => {
+                Err(TriggeredRequestError::Hook(error))
+            }
+            HookedRequestOutcome::Cancelled { .. } => Err(
+                TriggeredRequestError::Hook("Hook execution cancelled".into()),
+            ),
+            HookedRequestOutcome::AfterResponseHookFailed {
+                exchange, ..
+            } => {
+                // The HTTP response was received; treat as success for the
+                // caller but the hook failure is visible in UI/history.
+                Ok(exchange)
+            }
         }
     }
 }

@@ -3399,6 +3399,7 @@ dependencies = [
  "slumber_template",
  "slumber_util",
  "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
  "wiremock",
